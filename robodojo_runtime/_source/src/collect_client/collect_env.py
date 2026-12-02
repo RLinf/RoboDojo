@@ -29,48 +29,50 @@ def _expand_control_info(env, control_info: dict, env_idx: int):
     interpolation_nums = int(env.obs_manager.collect_interval)
     if interpolation_nums <= 0:
         return [deepcopy(control_info)]
-    control_info_list = [deepcopy(control_info) for _ in range(interpolation_nums)]
+    control_info_list = [
+        {k: dict(v) if isinstance(v, dict) else v for k, v in control_info.items()}
+        for _ in range(interpolation_nums)
+    ]
+    interp_count = int(np.floor(interpolation_nums * 0.8))
+    inv_denom = 1.0 / (interp_count + 1)
     for robot in env.robot_manager.robot_list:
         if robot.type != "target":
             continue
         key_name = env.robot_manager.process_name(robot.arm_name)
-        if key_name in control_info.keys():
+        if key_name in control_info:
             position = control_info[key_name]["position"]
             current_position = env.robot_manager.get_joint(robot, env_idx_list=[env_idx])[env_idx]
             if current_position is not None:
-                interp_count = int(np.floor(interpolation_nums * 0.8))
-                current_arr = np.array(current_position)
-                target_arr = np.array(position)
+                current_arr = np.asarray(current_position)
+                target_arr = np.asarray(position)
+                target_list = target_arr.tolist()
                 for i in range(interp_count):
-                    alpha = (i + 1) / (interp_count + 1)
+                    alpha = (i + 1) * inv_denom
                     interp_pos = (1 - alpha) * current_arr + alpha * target_arr
                     control_info_list[i][key_name]["position"] = interp_pos.tolist()
                 for i in range(interp_count, interpolation_nums):
-                    control_info_list[i][key_name]["position"] = target_arr.tolist()
+                    control_info_list[i][key_name]["position"] = target_list
         key_name = env.robot_manager.process_name(robot.gripper_name)
-        if key_name in control_info.keys() and robot.ee_type == "gripper":
+        if key_name in control_info and robot.ee_type == "gripper":
             position = control_info[key_name]["position"][0]
             current_position = env.robot_manager.get_end_effector_real_val(
                 robot, env_idx_list=[env_idx]
             )[env_idx][0]
             if current_position is not None:
-                interp_count = int(np.floor(interpolation_nums * 0.8))
                 scale = robot.gripper_scale
+                mimic = robot.gripper_move["mimic"]
+                mimic_mul, mimic_add = mimic[1], mimic[2]
                 for i in range(interp_count):
-                    alpha = (i + 1) / (interp_count + 1)
+                    alpha = (i + 1) * inv_denom
                     interp_pos = (1 - alpha) * current_position + alpha * position
                     interp_pos = np.clip(interp_pos, scale[0], scale[1])
-                    vals = [
+                    control_info_list[i][key_name]["position"] = [
                         interp_pos,
-                        interp_pos * robot.gripper_move["mimic"][1] + robot.gripper_move["mimic"][2],
+                        interp_pos * mimic_mul + mimic_add,
                     ]
-                    control_info_list[i][key_name]["position"] = vals
+                target_vals = [position, position * mimic_mul + mimic_add]
                 for i in range(interp_count, interpolation_nums):
-                    vals = [
-                        position,
-                        position * robot.gripper_move["mimic"][1] + robot.gripper_move["mimic"][2],
-                    ]
-                    control_info_list[i][key_name]["position"] = vals
+                    control_info_list[i][key_name]["position"] = target_vals
     return control_info_list
 
 
@@ -112,6 +114,7 @@ def create_collect_env(config, app, **kwargs):
             self.success = [True] * self.num_envs
             self.end_flag = [False] * self.num_envs
             self.take_action_cnt = [0] * self.num_envs
+            self._has_rendered_once = False
             run_id = os.environ.get("ROBODOJO_RUN_ID")
             if not run_id:
                 run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -180,14 +183,21 @@ def create_collect_env(config, app, **kwargs):
                 self.end_flag[idx] = True
             if not success or all(self.end_flag):
                 raise UnStableError("All scene Unstable Error!")
-            for _ in range(10):
-                self.render()
             setup_steps = int(os.environ.get("ROBODOJO_SETUP_STEPS", "200"))
-            for idx in range(setup_steps):
-                self.sim_step()
-                if idx % 5 == 0:
-                    self.render()
-                    self.obs_manager.get_obs()
+            for _ in range(setup_steps):
+                self.sim_step(render=False)
+            # Warm up RTX temporal GI / DLAA / auto-exposure after settling
+            # without running discarded obs_manager.get_obs() readbacks.
+            # Cold reset runs full 40-frame shader/GI warmup; warm resets reuse
+            # the existing CameraView and converge within 4 frames.
+            env_warmup = os.environ.get("ROBODOJO_SETUP_RENDER_FRAMES")
+            if env_warmup is not None:
+                warmup_renders = int(env_warmup)
+            else:
+                warmup_renders = 4 if self._has_rendered_once else 40
+            for _ in range(warmup_renders):
+                self.render()
+            self._has_rendered_once = True
 
         def close(self):
             self.obs_manager.reset()
@@ -207,7 +217,7 @@ def create_collect_env(config, app, **kwargs):
         def get_obs(self, env_idx=0):
             self.render()
             data = self.obs_manager.get_obs(env_idx_list=[env_idx])
-            return deepcopy(data[env_idx])
+            return data[env_idx]
 
         def apply_target(self, control_info: dict, env_idx=0):
             control_seq = _expand_control_info(self, control_info, env_idx)

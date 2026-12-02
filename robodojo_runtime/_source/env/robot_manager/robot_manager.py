@@ -41,6 +41,8 @@ class RobotManager:
         self.use_scene_cfg = []
         self.planner = dict()
         self.ik_solver = dict()
+        self._lazy_planner = bool(config.get("lazy_planner", False))
+        self._planner_robots = dict()
         self.robot_origin_endpose = None
         self.robot_init_joint = [dict() for _ in range(self.num_envs)]
         for idx, cfg in enumerate(self.robots_cfg):
@@ -49,7 +51,10 @@ class RobotManager:
                 self.robot_list.append(robot)
                 self.use_scene_cfg.append(True)
                 if robot.robot_name not in self.planner and cfg.get("need_planner", True):
-                    self._setup_planner(robot)
+                    if self._lazy_planner:
+                        self._planner_robots[robot.robot_name] = robot
+                    else:
+                        self._setup_planner(robot)
                 robot.type = cfg.get("type", "target")
                 self.target_arm_nums += 1 if robot.type == "target" else 0
             else:
@@ -59,15 +64,30 @@ class RobotManager:
                 self.robot_list.append(right_robot)
                 self.use_scene_cfg.append(False)
                 if left_robot.robot_name not in self.planner and cfg.get("need_planner", True):
-                    self._setup_planner(left_robot)
+                    if self._lazy_planner:
+                        self._planner_robots[left_robot.robot_name] = left_robot
+                    else:
+                        self._setup_planner(left_robot)
                 if right_robot.robot_name not in self.planner and cfg.get("need_planner", True):
-                    self._setup_planner(right_robot)
+                    if self._lazy_planner:
+                        self._planner_robots[right_robot.robot_name] = right_robot
+                    else:
+                        self._setup_planner(right_robot)
                 left_robot.type = cfg.get("type", "target")
                 right_robot.type = cfg.get("type", "target")
                 self.target_arm_nums += 1 if left_robot.type == "target" else 0
                 self.target_arm_nums += 1 if right_robot.type == "target" else 0
 
         self._set_robot_obs_name()
+        self._robot_obs_names = [
+            name
+            for robot in self.robot_list
+            for name in (self.process_name(robot.arm_name), self.process_name(robot.gripper_name))
+        ]
+        self._arm_name_to_robot = {robot.arm_name: robot for robot in self.robot_list}
+        self._gripper_name_to_robot = {robot.gripper_name: robot for robot in self.robot_list}
+        self._robot_to_key_idx = {id(robot): idx for idx, robot in enumerate(self.robot_list)}
+        self._env_ids_cache: dict[tuple, torch.Tensor] = {}
 
     def update_env_seeds(self, seeds: Sequence[int] | None):
         if seeds is None:
@@ -79,11 +99,7 @@ class RobotManager:
         self._seeds_per_env = seed_list
 
     def get_robot_obs_name(self):
-        obs_list = []
-        for idx, robot in enumerate(self.robot_list):
-            obs_list.append(self.process_name(robot.arm_name))
-            obs_list.append(self.process_name(robot.gripper_name))
-        return obs_list
+        return self._robot_obs_names
 
     def set_robot_init_pose(self):
         for idx, robot in enumerate(self.robot_list):
@@ -171,32 +187,28 @@ class RobotManager:
 
     def get_joint(self, robot, env_idx_list=None):
         if env_idx_list is None:
-            env_idx_list = list(range(self.num_envs))
-
-        results = {}
-        key = self.robot_key[self.robot_list.index(robot)]
+            env_idx_list = range(self.num_envs)
+        key = self.robot_key[self._robot_to_key_idx[id(robot)]]
         arm_indices = robot.arm_joint_indices
-        joint_state = key.data.joint_pos.clone()
+        joint_state = key.data.joint_pos
+        results = {}
         for env_idx in range(self.num_envs):
             if env_idx in env_idx_list:
-                joints = deepcopy(joint_state[env_idx][arm_indices])
-                results[env_idx] = np.array(joints.cpu())
+                results[env_idx] = joint_state[env_idx, arm_indices].detach().cpu().numpy().copy()
             else:
                 results[env_idx] = None
         return results
 
     def get_end_effector_real_val(self, robot, env_idx_list=None):
         if env_idx_list is None:
-            env_idx_list = list(range(self.num_envs))
-
-        results = {}
-        key = self.robot_key[self.robot_list.index(robot)]
+            env_idx_list = range(self.num_envs)
+        key = self.robot_key[self._robot_to_key_idx[id(robot)]]
         gripper_indices = robot.gripper_joint_indices
-        joint_state = key.data.joint_pos.clone()
+        joint_state = key.data.joint_pos
+        results = {}
         for env_idx in range(self.num_envs):
             if env_idx in env_idx_list:
-                joints = deepcopy(joint_state[env_idx][gripper_indices])
-                results[env_idx] = np.array(joints.cpu())
+                results[env_idx] = joint_state[env_idx, gripper_indices].detach().cpu().numpy().copy()
             else:
                 results[env_idx] = None
         return results
@@ -220,16 +232,16 @@ class RobotManager:
         return results
 
     def get_robot_by_arm_name(self, arm_name):
-        for robot in self.robot_list:
-            if robot.arm_name == arm_name:
-                return robot
-        raise ValueError(f"No robot found with arm name: {arm_name}")
+        robot = self._arm_name_to_robot.get(arm_name)
+        if robot is None:
+            raise ValueError(f"No robot found with arm name: {arm_name}")
+        return robot
 
     def get_robot_by_gripper_name(self, gripper_name):
-        for robot in self.robot_list:
-            if robot.gripper_name == gripper_name:
-                return robot
-        raise ValueError(f"No robot found with gripper name: {gripper_name}")
+        robot = self._gripper_name_to_robot.get(gripper_name)
+        if robot is None:
+            raise ValueError(f"No robot found with gripper name: {gripper_name}")
+        return robot
 
     def plan_endeffector_joint(
         self,
@@ -334,6 +346,8 @@ class RobotManager:
         trans_target_pose = deepcopy(target_pose)
         if trans == "relative":
             trans_target_pose = self._trans_from_endlink_to_gripper(target_pose, robot)
+        if robot.robot_name not in self.ik_solver and robot.robot_name in self._planner_robots:
+            self._setup_planner(self._planner_robots[robot.robot_name])
         planner = self.ik_solver[robot.robot_name]
         robot_pose = deepcopy(robot.entity_origin_pose)
         return planner.solve_ik_to_joint(
@@ -363,51 +377,50 @@ class RobotManager:
         sim = self.sim.sim
         scene = self.scene
         num_envs = scene.num_envs
-        plan_num, plan_lst = 0, []
-        for env_idx in range(num_envs):
-            if isinstance(meta_control_list[env_idx], MetaControl):
-                plan_num += 1
-                plan_lst.append(env_idx)
-        for robot in self.robot_list:
-            if robot.robot_type == "arm":
-                action_dim = len(robot.arm_joint_indices)
-                gripper_dim = len(robot.gripper_joint_indices)
-                arm = self.robot_key[self.robot_list.index(robot)]
-                arm_position = torch.zeros((plan_num, action_dim), device=sim.device, dtype=torch.float32)
-                arm_velocity = torch.zeros((plan_num, action_dim), device=sim.device, dtype=torch.float32)
-                gripper_position = torch.zeros((plan_num, gripper_dim), device=sim.device, dtype=torch.float32)
+        plan_lst = [
+            env_idx for env_idx in range(num_envs) if isinstance(meta_control_list[env_idx], MetaControl)
+        ]
+        plan_num = len(plan_lst)
+        if plan_num == 0:
+            return
+        resolved_actions = [
+            meta_control_list[env_idx].get_action(self, env_idx=env_idx) for env_idx in plan_lst
+        ]
+        cache_key = (sim.device, tuple(plan_lst))
+        env_ids = self._env_ids_cache.get(cache_key)
+        if env_ids is None:
+            env_ids = torch.tensor(plan_lst, dtype=torch.int32, device=sim.device)
+            self._env_ids_cache[cache_key] = env_ids
 
-                for id, env_idx in enumerate(plan_lst):
-                    meta_control = meta_control_list[env_idx].get_action(
-                        self,
-                        env_idx=env_idx,
-                    )  # get action dict
-                    arm_position[id] = torch.tensor(
-                        meta_control[self.process_name(robot.arm_name)]["position"],
-                        device=sim.device,
-                        dtype=torch.float32,
-                    )
-                    arm_velocity[id] = torch.tensor(
-                        meta_control[self.process_name(robot.arm_name)]["velocity"],
-                        device=sim.device,
-                        dtype=torch.float32,
-                    )
-                    gripper_position[id][:] = torch.tensor(
-                        meta_control[self.process_name(robot.gripper_name)]["position"],
-                        device=sim.device,
-                        dtype=torch.float32,
-                    )
+        for robot_idx, robot in enumerate(self.robot_list):
+            if robot.robot_type != "arm":
+                continue
+            action_dim = len(robot.arm_joint_indices)
+            arm = self.robot_key[robot_idx]
+            arm_key = self.process_name(robot.arm_name)
+            gripper_key = self.process_name(robot.gripper_name)
 
-                env_ids = torch.tensor(plan_lst, dtype=torch.int32, device=arm_velocity.device)
-                arm.set_joint_position_target(arm_position, joint_ids=robot.arm_joint_indices, env_ids=env_ids)  # arm
-                arm.set_joint_velocity_target(arm_velocity, joint_ids=robot.arm_joint_indices, env_ids=env_ids)  # arm
-                arm.set_joint_position_target(
-                    gripper_position,
-                    joint_ids=robot.gripper_joint_indices,
-                    env_ids=env_ids,
-                )  # gripper
-            else:
-                pass
+            arm_pos_rows = []
+            arm_vel_rows = []
+            gripper_pos_rows = []
+            for meta_control in resolved_actions:
+                arm_entry = meta_control[arm_key]
+                arm_pos_rows.append(arm_entry["position"])
+                vel = arm_entry["velocity"]
+                arm_vel_rows.append([0.0] * action_dim if isinstance(vel, (int, float)) and vel == 0 else vel)
+                gripper_pos_rows.append(meta_control[gripper_key]["position"])
+
+            arm_position = torch.as_tensor(arm_pos_rows, device=sim.device, dtype=torch.float32)
+            arm_velocity = torch.as_tensor(arm_vel_rows, device=sim.device, dtype=torch.float32)
+            gripper_position = torch.as_tensor(gripper_pos_rows, device=sim.device, dtype=torch.float32)
+
+            arm.set_joint_position_target(arm_position, joint_ids=robot.arm_joint_indices, env_ids=env_ids)
+            arm.set_joint_velocity_target(arm_velocity, joint_ids=robot.arm_joint_indices, env_ids=env_ids)
+            arm.set_joint_position_target(
+                gripper_position,
+                joint_ids=robot.gripper_joint_indices,
+                env_ids=env_ids,
+            )
 
     def _trans_from_endlink_to_gripper(self, target_pose, robot):
         inv_delta_matrix = robot.inv_delta_matrix
