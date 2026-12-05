@@ -393,3 +393,533 @@ def test_worker_reports_errors_and_closes_on_eof(monkeypatch):
         thread.join(5)
     assert not thread.is_alive()
     assert events == [{"task_name": "pick"}, ("close", False)]
+
+
+def test_lean_config_flags_and_observation_payload(native, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    import yaml
+
+    from robodojo_runtime import VENDORED_SOURCE_ROOT
+
+    native.task_config = {"include_vision_dict": False}
+    obs = native.get_obs()
+    assert "vision" not in obs
+    assert obs["full_image"].shape == (2, 3, 3)
+    assert obs["state"].shape == (14,)
+
+    root = VENDORED_SOURCE_ROOT
+    monkeypatch.setitem(
+        sys.modules,
+        "env.global_configs",
+        SimpleNamespace(
+            BENCHMARK="RoboDojo",
+            ROOT_DIR=str(root),
+            ENV_CONFIG_PATH=str(root / "env_cfg"),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "utils.load_file",
+        SimpleNamespace(load_yaml=lambda p: yaml.safe_load(Path(p).read_text()) or {}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "utils.pipeline_utils",
+        SimpleNamespace(
+            process_config=lambda cfg, *, task_name: (cfg, None),
+            process_randomization=lambda cfg: cfg,
+            resolve_random_task_num_envs=lambda task, count, sim: count,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "task.RoboDojo.task_registry",
+        SimpleNamespace(
+            task_config_path=lambda directory, name: Path(directory) / f"{name}.yml",
+        ),
+    )
+    cfg = bridge._build_env_cfg(
+        SimpleNamespace(
+            task="fill_pen_holder",
+            env_cfg_type="arx_x5",
+            num_envs=1,
+            cuda_device=0,
+            save_dir=str(tmp_path),
+            include_depth=False,
+            include_camera_calibration=False,
+            lazy_planner=True,
+        )
+    )
+    assert not cfg.collect_cfg.observation.vision.depth
+    assert not cfg.collect_cfg.observation.vision.intrinsic_matrix
+    assert not cfg.collect_cfg.observation.vision.extrinsic_matrix
+    assert cfg.robot.lazy_planner is True
+    assert cfg.sim.physx.gpu_max_rigid_contact_count == 524288
+    assert cfg.sim.physx.gpu_max_soft_body_contacts == 1024
+    for name in ("common", "cam_head", "cam_left_wrist", "cam_right_wrist"):
+        assert "distance_to_image_plane_capture" not in cfg.camera.annotator[name]
+    garment_cfg = bridge._build_env_cfg(
+        SimpleNamespace(
+            task="fold_clothes",
+            env_cfg_type="arx_x5",
+            num_envs=1,
+            cuda_device=0,
+            save_dir=str(tmp_path),
+            slim_physx=True,
+        )
+    )
+    assert "physx" not in garment_cfg.sim
+
+
+def test_vector_env_pipelines_remote_calls_and_reset_and_get_obs(monkeypatch):
+    order = []
+
+    class ParallelSlot:
+        def __init__(self, cfg, *, wait=True):
+            self.idx = len(order)
+            order.append(("spawn", wait))
+            self.native = object.__new__(bridge.NativeEnv)
+            self.native.env, _ = native_scene()
+            self.native.task_config = {}
+            self.native.action_dims = (6, 6, 1, 1)
+            self.native.random = False
+            self.native._terminated = self.native._truncated = False
+            self.native._last_obs = None
+            self._pending = None
+
+        def wait_ready(self):
+            order.append(("ready", self.idx))
+
+        def send(self, method, *args):
+            order.append(("send", self.idx, method))
+            self._pending = getattr(self.native, method)(*args)
+
+        def recv(self):
+            order.append(("recv", self.idx))
+            return self._pending
+
+        def send_close(self, clear_cache):
+            order.append(("send_close", self.idx, clear_cache))
+
+        def finish_close(self, deadline=None):
+            del deadline
+            order.append(("finish_close", self.idx))
+
+    monkeypatch.setattr(bridge, "_RemoteEnv", ParallelSlot)
+    env = bridge.VectorEnv({"task_name": "pick"}, 2, [0, 1])
+    assert order[:4] == [("spawn", False), ("spawn", False), ("ready", 0), ("ready", 1)]
+
+    order.clear()
+    obs = env.reset_and_get_obs(env_idx=[1], env_seeds=[0, 5])
+    assert len(obs) == 2
+    assert env.env_seeds == [0, 5]
+    assert order == [
+        ("send", 0, "get_obs"),
+        ("send", 1, "reset_and_get_obs"),
+        ("recv", 0),
+        ("recv", 1),
+    ]
+
+    order.clear()
+    env.step(np.zeros((2, 1, 14)))
+    assert order == [
+        ("send", 0, "step"),
+        ("send", 1, "step"),
+        ("recv", 0),
+        ("recv", 1),
+    ]
+
+    order.clear()
+    env.close(False)
+    assert order == [
+        ("send_close", 0, False),
+        ("send_close", 1, False),
+        ("finish_close", 0),
+        ("finish_close", 1),
+    ]
+
+
+def test_vector_env_partial_reset_error_reports_failed_slots(monkeypatch):
+    import pickle
+
+    class FlakySlot:
+        def __init__(self, cfg, *, wait=True):
+            del cfg, wait
+            self.native = object.__new__(bridge.NativeEnv)
+            self.native.env, _ = native_scene()
+            self.native.task_config = {}
+            self.native.action_dims = (6, 6, 1, 1)
+            self.native.random = False
+            self.native._terminated = self.native._truncated = False
+            self.native._last_obs = None
+            self.fail_next = False
+            self._pending = None
+            self._error = None
+
+        def wait_ready(self):
+            pass
+
+        def send(self, method, *args):
+            self._error = None
+            if method in ("reset", "reset_and_get_obs") and self.fail_next:
+                self.fail_next = False
+                self._error = RuntimeError("UnStableError: scene drifted")
+                return
+            self._pending = getattr(self.native, method)(*args)
+
+        def recv(self):
+            if self._error is not None:
+                raise self._error
+            return self._pending
+
+        def send_close(self, clear_cache):
+            del clear_cache
+
+        def finish_close(self, deadline=None):
+            del deadline
+
+    monkeypatch.setattr(bridge, "_RemoteEnv", FlakySlot)
+    env = bridge.VectorEnv({"task_name": "pick"}, 3, [0, 1, 2])
+    env.envs[1].fail_next = True
+    with pytest.raises(bridge.PartialResetError) as exc_info:
+        env.reset_and_get_obs(env_seeds=[10, 11, 12])
+    assert exc_info.value.failed_indices == [1]
+    assert "UnStableError" in str(exc_info.value)
+    # Slots 0 and 2 succeeded so their seeds updated; slot 1 stayed on old seed.
+    assert env.env_seeds == [10, 1, 12]
+    restored = pickle.loads(pickle.dumps(exc_info.value))
+    assert restored.failed_indices == [1]
+    obs = env.reset_and_get_obs(env_idx=[1], env_seeds=[10, 11, 12])
+    assert len(obs) == 3
+    assert env.env_seeds == [10, 11, 12]
+    env.close(False)
+
+
+def _cohort_native_scene(num_envs: int):
+    events = []
+    robots = [
+        SimpleNamespace(
+            type="target",
+            arm_name=f"{arm}_arm",
+            gripper_name=f"{arm}_ee",
+            ee_type="gripper",
+            gripper_move={"sign": sign, "mimic": [0, -1, 0]},
+            gripper_scale=[0.0, 0.04],
+        )
+        for arm, sign in (("left", 1), ("right", -1))
+    ]
+
+    def _raw(idx):
+        return {
+            "vision": {
+                key: {"color": np.full((2, 3, 3), idx, dtype=np.uint8)}
+                for key in ("cam_head", "cam_left_wrist", "cam_right_wrist")
+            },
+            "state": {
+                key: np.full(width, float(idx))
+                for key, width in zip(bridge.JOINT_KEYS, (6, 6, 1, 1))
+            },
+        }
+
+    class Collect:
+        def reset(self, seed):
+            events.append(("reset", list(seed)))
+            self.take_action_cnt = [0] * num_envs
+            self.end_flag = [False] * num_envs
+
+    env = Collect()
+    env.num_envs = num_envs
+    env.step_lim = 4
+    env.take_action_cnt = [0] * num_envs
+    env.end_flag = [False] * num_envs
+    pushed = []
+
+    class ControlMgr:
+        def __init__(self):
+            self._q = {i: [] for i in range(num_envs)}
+
+        def push(self, ids, seqs):
+            pushed.append((list(ids), len(seqs)))
+            for i, seq in zip(ids, seqs):
+                self._q[i].extend(seq)
+
+        def get_empty(self, ids):
+            return [i for i in ids if not self._q[i]]
+
+        def pop(self, ids):
+            for i in ids:
+                if self._q[i]:
+                    self._q[i].pop(0)
+
+    cm = ControlMgr()
+    env.robot_manager = SimpleNamespace(
+        robot_list=robots,
+        process_name=lambda name: name + "_joint_state",
+        control_manager=cm,
+    )
+    env.obs_manager = SimpleNamespace(
+        desc_manager=SimpleNamespace(
+            get_one_description=lambda: [f"Task {i}" for i in range(num_envs)]
+        ),
+        get_obs=lambda env_idx_list=None: [_raw(i) for i in (env_idx_list or range(num_envs))],
+    )
+    env.reward_manager = SimpleNamespace(
+        step=lambda ids: events.append(("reward_step", list(ids))),
+        get_reward=lambda **kw: [
+            1.0 if env.take_action_cnt[i] >= 2 and i == 0 else 0.0 for i in range(num_envs)
+        ],
+    )
+    env.render = lambda: events.append("render")
+    env.step = lambda ids: cm.pop(ids)
+    env.get_score = lambda: events.append("score")
+    return env, events, pushed
+
+
+def test_native_env_batch_step_and_unstable_cohort(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=lambda env, ctrl, idx: [ctrl]),
+    )
+    obj = object.__new__(bridge.NativeEnv)
+    obj.env, _events, pushed = _cohort_native_scene(3)
+    obj.app = None
+    obj.task_config = {"include_vision_dict": False}
+    obj.action_dims = (6, 6, 1, 1)
+    obj.random = False
+    obj.num_envs = 3
+    obj._closed = False
+    obj._terminated_batch = [False] * 3
+    obj._truncated_batch = [False] * 3
+    obj._last_obs_batch = [None] * 3
+
+    obs0 = obj.reset_and_get_obs_batch([10, 11, 12])
+    assert len(obs0) == 3
+    assert [o["instruction"] for o in obs0] == ["Task 0", "Task 1", "Task 2"]
+
+    # Slot 0 succeeds at step 2, stays latched on step 3 while slots 1 & 2 keep stepping.
+    obs, rewards, term, trunc, infos = obj.step_batch(np.zeros((3, 3, 14)))
+    assert len(obs) == 3
+    assert term.tolist() == [True, False, False]
+    assert trunc.tolist() == [False, False, False]
+    assert [info["executed_steps"] for info in infos] == [2, 3, 3]
+    assert pushed[-1][0] == [1, 2]
+    assert rewards.tolist() == [1.0, 0.0, 0.0]
+
+    # Unstable cohort slot raises UnStableError on reset_batch.
+    def _unstable_reset(seed):
+        obj.env.end_flag = [False, True, False]
+
+    obj.env.reset = _unstable_reset
+    with pytest.raises(RuntimeError, match="Unstable cohort slots"):
+        obj.reset_batch([10, 11, 12])
+
+
+def test_vector_env_cohort_parallel_and_partial_reset_error(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=lambda env, ctrl, idx: [ctrl]),
+    )
+    created = []
+
+    class CohortWorker:
+        def __init__(self, cfg, *, wait=True, num_envs=1):
+            del wait
+            n = num_envs
+            created.append((n, cfg["save_dir"]))
+            self.native = object.__new__(bridge.NativeEnv)
+            self.native.env, _, _ = _cohort_native_scene(n)
+            self.native.task_config = {"include_vision_dict": False}
+            self.native.action_dims = (6, 6, 1, 1)
+            self.native.random = False
+            self.native.num_envs = n
+            self.native._terminated_batch = [False] * n
+            self.native._truncated_batch = [False] * n
+            self.native._last_obs_batch = [None] * n
+            self.fail_next = False
+            self._pending = None
+            self._error = None
+
+        def wait_ready(self):
+            pass
+
+        def send(self, method, *args):
+            self._error = None
+            if method in ("reset_batch", "reset_and_get_obs_batch") and self.fail_next:
+                self.fail_next = False
+                self._error = RuntimeError("UnStableError: cohort drifted")
+                return
+            self._pending = getattr(self.native, method)(*args)
+
+        def recv(self):
+            if self._error is not None:
+                raise self._error
+            return self._pending
+
+        def send_close(self, clear_cache):
+            del clear_cache
+
+        def finish_close(self, deadline=None):
+            del deadline
+
+    monkeypatch.setattr(bridge, "_RemoteEnv", CohortWorker)
+    env = bridge.VectorEnv({"task_name": "pick", "cohort_size": 4}, 6, [0, 1, 2, 3, 4, 5])
+    assert len(env.envs) == 2
+    assert [c[0] for c in created] == [4, 2]
+
+    # Partial slice inside cohort 0 is rejected.
+    with pytest.raises(ValueError, match="whole cohort"):
+        env.reset(env_idx=[0, 1])
+
+    # Cohort 1 fails reset -> PartialResetError reports only cohort 1's global slots [4, 5].
+    env.envs[1].fail_next = True
+    with pytest.raises(bridge.PartialResetError) as exc_info:
+        env.reset_and_get_obs(env_seeds=[10, 11, 12, 13, 14, 15])
+    assert exc_info.value.failed_indices == [4, 5]
+    assert env.env_seeds == [10, 11, 12, 13, 4, 5]
+
+    # Retry only failed cohort [4, 5].
+    obs = env.reset_and_get_obs(env_idx=[4, 5], env_seeds=[10, 11, 12, 13, 24, 25])
+    assert len(obs) == 6
+    assert env.env_seeds == [10, 11, 12, 13, 24, 25]
+
+    obs, rewards, term, trunc, infos = env.step(np.zeros((6, 2, 14)))
+    assert len(obs) == len(infos) == 6
+    assert rewards.shape == term.shape == trunc.shape == (6,)
+    assert term.tolist() == [True, False, False, False, True, False]
+    env.close(False)
+
+
+def test_slim_physx_caps_scaling():
+    c1 = bridge._build_slim_physx_caps(1)
+    c8 = bridge._build_slim_physx_caps(8)
+    c16 = bridge._build_slim_physx_caps(16)
+    assert c1["gpu_max_rigid_contact_count"] == 524288
+    assert c8["gpu_max_rigid_contact_count"] == 1048576
+    assert c16["gpu_max_rigid_contact_count"] == 2097152
+
+
+def test_single_cohort_uses_remote_worker_and_headless_kit_flags(monkeypatch, tmp_path):
+    closed_events = []
+
+    class SingleCohortWorker:
+        def __init__(self, cfg, *, wait=True, num_envs=1):
+            del cfg, wait
+            assert num_envs == 4
+            self.closed = False
+
+        def wait_ready(self):
+            pass
+
+        def send_close(self, clear_cache):
+            closed_events.append(("send_close", clear_cache))
+
+        def finish_close(self, deadline=None):
+            assert deadline is not None
+            closed_events.append(("finish_close", True))
+
+    monkeypatch.setattr(bridge, "_RemoteEnv", SingleCohortWorker)
+    vec = bridge.VectorEnv({"task_name": "pick", "cohort_size": 4}, 4, [0, 1, 2, 3])
+    assert len(vec.envs) == 1
+    vec.close(False)
+    assert closed_events == [("send_close", False), ("finish_close", True)]
+
+    captured = {}
+
+    class Launcher:
+        @staticmethod
+        def add_app_launcher_args(parser):
+            pass
+
+        def __init__(self, args):
+            captured["kit_args"] = args.kit_args
+            self.app = SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "isaaclab.app", SimpleNamespace(AppLauncher=Launcher))
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(create_collect_env=lambda cfg, app: native_scene()[0]),
+    )
+    monkeypatch.setattr(bridge, "_build_env_cfg", lambda args: None)
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("ROBODOJO_SOURCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5")
+    bridge.NativeEnv({"task_name": "pick"})
+    for flag in (
+        "--/renderer/multiGpu/enabled=false",
+        "--/renderer/multiGpu/autoEnable=false",
+        "--/renderer/activeGpu=5",
+        "--/app/livestream/enabled=false",
+        "--/rtx-transient/resourcemanager/memoryBudget=0.04",
+    ):
+        assert flag in captured["kit_args"]
+
+
+def test_cohort_env_in_process_and_remote_contract(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=lambda env, ctrl, idx: [ctrl]),
+    )
+    closed = []
+
+    native_cls = bridge.NativeEnv
+
+    def _make_fake_native(cfg, *, num_envs=1):
+        del cfg
+        native = object.__new__(native_cls)
+        native.env, _, _ = _cohort_native_scene(num_envs)
+        native.task_config = {"include_vision_dict": False}
+        native.action_dims = (6, 6, 1, 1)
+        native.random = False
+        native.num_envs = num_envs
+        native._terminated_batch = [False] * num_envs
+        native._truncated_batch = [False] * num_envs
+        native._last_obs_batch = [None] * num_envs
+        native.check_seeds = lambda seeds: [s >= 0 for s in seeds]
+        native.close = lambda clear_cache=True: closed.append(("native", clear_cache))
+        return native
+
+    monkeypatch.setattr(bridge, "NativeEnv", _make_fake_native)
+
+    cohort = bridge.CohortEnv({"task_name": "pick"}, num_envs=4, env_seeds=[1, 2, 3, 4])
+    obs = cohort.reset_and_get_obs([10, 11, 12, 13])
+    assert len(obs) == 4
+    assert cohort.env_seeds == [10, 11, 12, 13]
+    assert cohort.check_seeds([0, -1]) == [True, False]
+
+    obs, rewards, term, trunc, infos = cohort.step(np.zeros((4, 2, 14)))
+    assert len(obs) == len(infos) == 4
+    assert rewards.shape == term.shape == trunc.shape == (4,)
+    assert term.tolist() == [True, False, False, False]
+
+    with pytest.raises(ValueError, match="Expected 4 seeds"):
+        cohort.reset([1, 2])
+    with pytest.raises(ValueError, match="actions must have shape"):
+        cohort.step(np.zeros((3, 2, 14)))
+
+    cohort.close(False)
+    cohort.close(True)  # idempotent
+    assert closed == [("native", False)]
+
+    class FakeRemote:
+        def __init__(self, cfg, *, wait=True, num_envs=1):
+            del wait
+            self.native = _make_fake_native(cfg, num_envs=num_envs)
+
+        def call(self, method, *args):
+            return getattr(self.native, method)(*args)
+
+        def close(self, clear_cache):
+            closed.append(("remote", clear_cache))
+
+    monkeypatch.setattr(bridge, "_RemoteEnv", FakeRemote)
+    remote_cohort = bridge.CohortEnv(
+        {"task_name": "pick"}, num_envs=2, env_seeds=[5, 6], in_process=False
+    )
+    assert len(remote_cohort.reset_and_get_obs()) == 2
+    remote_cohort.close(True)
+    assert closed[-1] == ("remote", True)

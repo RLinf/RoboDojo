@@ -32,13 +32,23 @@ def load_json(file_path):
         return json.loads(s)
 
 
+_OBJECT_METADATA_CACHE: dict[tuple[str, int], dict | None] = {}
+_DESC_INFO_CACHE: dict[tuple[str, int], dict | None] = {}
+
+
 def load_object_metadata(modeldir, index):
+    cache_key = (str(modeldir), int(index))
+    if cache_key in _OBJECT_METADATA_CACHE:
+        cached = _OBJECT_METADATA_CACHE[cache_key]
+        return dict(cached) if cached is not None else None
+
     obj_path = Path(modeldir) / f"{index:05d}"
     output = dict()
 
     # 1. load trajectory json
     p = obj_path / "metadata.json"
     if not p.exists():
+        _OBJECT_METADATA_CACHE[cache_key] = None
         return None
     try:
         with p.open("r", encoding="utf-8") as f:
@@ -56,15 +66,26 @@ def load_object_metadata(modeldir, index):
 
     for key in required_keys:
         if output.get(key) == {}:
+            _OBJECT_METADATA_CACHE[cache_key] = None
             return None
 
-    return output
+    _OBJECT_METADATA_CACHE[cache_key] = output
+    return dict(output)
 
 
 def load_desc_info(modeldir, index, key="Rigid"):
+    del key
+    cache_key = (str(modeldir), int(index))
+    if cache_key in _DESC_INFO_CACHE:
+        cached = _DESC_INFO_CACHE[cache_key]
+        if cached is None:
+            return None
+        return {"description": list(cached["description"]), "caption": cached["caption"]}
+
     obj_path = Path(modeldir) / f"{index:05d}"
     p = obj_path / "description.json"
     if not p.exists():
+        _DESC_INFO_CACHE[cache_key] = None
         return None
     try:
         with p.open("r", encoding="utf-8") as f:
@@ -81,4 +102,5 @@ def load_desc_info(modeldir, index, key="Rigid"):
     else:
         output["description"] = []
     output["caption"] = data.get("caption", "")
-    return output
+    _DESC_INFO_CACHE[cache_key] = output
+    return {"description": list(output["description"]), "caption": output["caption"]}
