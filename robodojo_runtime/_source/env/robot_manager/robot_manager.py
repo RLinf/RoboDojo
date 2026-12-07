@@ -155,60 +155,51 @@ class RobotManager:
 
     def get_link_pose(self, robot, link_name, env_idx_list=None, is_relative=False):
         if env_idx_list is None:
-            env_idx_list = list(range(self.num_envs))
+            env_idx_set = None
+        else:
+            env_idx_set = set(env_idx_list)
 
-        results = {}
-        key = self.robot_key[self.robot_list.index(robot)]
+        key = self.robot_key[self._robot_to_key_idx[id(robot)]]
         entity_link = key.body_names
-        env_origin_pos = deepcopy(self.scene.env_origins)
-        link_pose = key.data.body_link_pose_w.clone()
-
         if link_name not in entity_link:
             raise ValueError(f"Link name {link_name} not found in robot {robot.robot_name}")
 
         link_idx = entity_link.index(link_name)
-        for env_idx in range(self.num_envs):
-            if env_idx in env_idx_list:
-                pose = deepcopy(link_pose[env_idx][link_idx])
-                if not is_relative:
-                    results[env_idx] = np.array(pose.cpu())
-                else:
-                    origin_pos = env_origin_pos[env_idx]
-                    # pose: [x, y, z, qw, qx, qy, qz] in world frame
-                    # origin_pos: [x, y, z] of env origin in world frame
-                    # relative position = world_pos - origin_pos (origin has translation only)
-                    rel_pose = pose.clone()
-                    rel_pose[:3] = rel_pose[:3] - origin_pos
-                    results[env_idx] = np.array(rel_pose.cpu())
+        poses_np = key.data.body_link_pose_w[:, link_idx].detach().cpu().numpy().copy()
+        if is_relative:
+            origins_np = self.scene.env_origins.detach().cpu().numpy()
+            poses_np[:, :3] = poses_np[:, :3] - origins_np
 
+        results = {}
+        for env_idx in range(self.num_envs):
+            if env_idx_set is None or env_idx in env_idx_set:
+                results[env_idx] = poses_np[env_idx]
             else:
                 results[env_idx] = None
         return results
 
     def get_joint(self, robot, env_idx_list=None):
-        if env_idx_list is None:
-            env_idx_list = range(self.num_envs)
+        env_idx_set = None if env_idx_list is None else set(env_idx_list)
         key = self.robot_key[self._robot_to_key_idx[id(robot)]]
         arm_indices = robot.arm_joint_indices
-        joint_state = key.data.joint_pos
+        joints_np = key.data.joint_pos[:, arm_indices].detach().cpu().numpy().copy()
         results = {}
         for env_idx in range(self.num_envs):
-            if env_idx in env_idx_list:
-                results[env_idx] = joint_state[env_idx, arm_indices].detach().cpu().numpy().copy()
+            if env_idx_set is None or env_idx in env_idx_set:
+                results[env_idx] = joints_np[env_idx]
             else:
                 results[env_idx] = None
         return results
 
     def get_end_effector_real_val(self, robot, env_idx_list=None):
-        if env_idx_list is None:
-            env_idx_list = range(self.num_envs)
+        env_idx_set = None if env_idx_list is None else set(env_idx_list)
         key = self.robot_key[self._robot_to_key_idx[id(robot)]]
         gripper_indices = robot.gripper_joint_indices
-        joint_state = key.data.joint_pos
+        grip_np = key.data.joint_pos[:, gripper_indices].detach().cpu().numpy().copy()
         results = {}
         for env_idx in range(self.num_envs):
-            if env_idx in env_idx_list:
-                results[env_idx] = joint_state[env_idx, gripper_indices].detach().cpu().numpy().copy()
+            if env_idx_set is None or env_idx in env_idx_set:
+                results[env_idx] = grip_np[env_idx]
             else:
                 results[env_idx] = None
         return results

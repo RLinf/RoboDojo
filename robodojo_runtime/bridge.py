@@ -393,6 +393,7 @@ class NativeEnv:
         self._terminated_batch = [False] * self.num_envs
         self._truncated_batch = [False] * self.num_envs
         self._last_obs_batch: list[dict | None] = [None] * self.num_envs
+        self._macro_controller = None
         from isaaclab.app import AppLauncher
 
         parser = argparse.ArgumentParser()
@@ -567,6 +568,86 @@ class NativeEnv:
         """Reset all slots in this cohort and return initial observations in one call."""
         self.reset_batch(seeds=seeds)
         return self.get_obs_batch()
+
+    def _get_macro_controller(self):
+        if self._macro_controller is None:
+            from robodojo_runtime.macro_controller import BatchMotionController
+
+            self._macro_controller = BatchMotionController(
+                self.env,
+                self.num_envs,
+                max_episode_steps=self.task_config.get("max_episode_steps"),
+                use_batched_ik=bool(self.task_config.get("use_batched_ik", True)),
+            )
+        return self._macro_controller
+
+    def reset_macro_batch(self, seeds: list[int] | None = None) -> list[dict]:
+        """Reset all slots in this cohort and return initial PEAR macro observations."""
+        t0 = time.perf_counter()
+        self.reset_batch(seeds=seeds)
+        reset_s = time.perf_counter() - t0
+        controller = self._get_macro_controller()
+        controller.sync_from_sim()
+        t_ik_warm = time.perf_counter()
+        controller.prewarm_ik()
+        ik_warm_s = time.perf_counter() - t_ik_warm
+        t_r = time.perf_counter()
+        obs_list = self.get_obs_batch()
+        render_s = time.perf_counter() - t_r
+        states = controller.states()
+        timing = {"reset_s": reset_s, "ik_warm_s": ik_warm_s, "render_s": render_s}
+        results: list[dict] = []
+        for i in range(self.num_envs):
+            obs = obs_list[i]
+            images = [
+                obs[key]
+                for key in ("full_image", "left_wrist_image", "right_wrist_image")
+                if obs.get(key) is not None
+            ]
+            results.append(
+                {
+                    "state": states[i],
+                    "images": images,
+                    "instruction": obs["instruction"],
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                    "env_end_reason": None,
+                    "timing": timing,
+                }
+            )
+        return results
+
+    def step_macro_batch(self, actions: list[dict[str, dict[str, float]] | None]) -> list[dict]:
+        """Execute one PEAR macro action per active slot with a single end-of-turn render."""
+        controller = self._get_macro_controller()
+        slot_results = controller.move_batch(actions, self._terminated_batch, self._truncated_batch)
+        # Invalidate cached observations for slots that stepped.
+        for i, act in enumerate(actions):
+            if act is not None:
+                self._last_obs_batch[i] = None
+        any_live = any(not r["done"] and actions[i] is not None for i, r in enumerate(slot_results))
+        t_r = time.perf_counter()
+        obs_list = self.get_obs_batch() if any_live else None
+        render_s = time.perf_counter() - t_r
+        states = controller.states()
+        timing = {**controller.last_timing, "render_s": render_s}
+        for i, res in enumerate(slot_results):
+            res["state"] = states[i]
+            res["timing"] = timing
+            if obs_list is not None and not res["done"] and actions[i] is not None:
+                obs = obs_list[i]
+                res["images"] = [
+                    obs[key]
+                    for key in ("full_image", "left_wrist_image", "right_wrist_image")
+                    if obs.get(key) is not None
+                ]
+                res["instruction"] = obs["instruction"]
+            else:
+                res["images"] = None
+        return slot_results
 
     def step_batch(self, actions: np.ndarray) -> tuple:
         """Execute a (M, H, A) chunk across all active slots in this cohort."""
@@ -943,6 +1024,19 @@ class CohortEnv:
         obs = self._call("reset_and_get_obs_batch", seeds)
         self.env_seeds = seeds
         return list(obs)
+
+    def reset_macro(self, env_seeds: list[int] | None = None) -> list[dict]:
+        """Reset every slot in this cohort and return initial PEAR macro observations."""
+        seeds = self._resolve_seeds(env_seeds)
+        obs = self._call("reset_macro_batch", seeds)
+        self.env_seeds = seeds
+        return list(obs)
+
+    def step_macro(self, actions: list[dict[str, dict[str, float]] | None]) -> list[dict]:
+        """Execute one PEAR macro action per active slot in this cohort."""
+        if len(actions) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} macro actions, got {len(actions)}")
+        return list(self._call("step_macro_batch", actions))
 
     def get_obs(self) -> list[dict]:
         """Return observations for every slot in this cohort."""

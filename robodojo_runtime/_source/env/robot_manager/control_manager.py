@@ -9,7 +9,7 @@ class MetaControl:  # Single control signal for one env step
         self.control_info_dict = control_info_dict if control_info_dict is not None else dict()
         self._resolved = _resolved
 
-    def get_action(self, robot_manager, env_idx):
+    def get_action(self, robot_manager, env_idx, prefetched_gripper=None):
         if self._resolved:
             return self.control_info_dict
 
@@ -23,7 +23,10 @@ class MetaControl:  # Single control signal for one env step
             }
 
         def process_gripper_val(robot_manager, robot, position, gripper_eps=0.2, env_idx=None):
-            real_gripper_val = robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
+            if prefetched_gripper is not None and id(robot) in prefetched_gripper:
+                real_gripper_val = prefetched_gripper[id(robot)][env_idx]
+            else:
+                real_gripper_val = robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
             real_gripper_val = real_gripper_val[0]
             scale = robot.gripper_scale
             span = scale[1] - scale[0]
@@ -128,13 +131,23 @@ class ControlManager:  # Control sequences for all environments
         empty_queue_list = self.get_empty(env_idx_list)
         assert len(empty_queue_list) == 0, f"[ERROR] Empty Control Queue: {empty_queue_list}"
         obs_list = self.robot_manager.get_robot_obs_name()
+        env_idx_set = set(env_idx_list)
+        prefetched_gripper = {}
+        if env_idx_set:
+            for robot in self.robot_manager.robot_list:
+                if getattr(robot, "ee_type", None) == "gripper":
+                    prefetched_gripper[id(robot)] = self.robot_manager.get_end_effector_real_val(
+                        robot, env_idx_list=env_idx_list
+                    )
         res = []
         for env_idx in range(self.num_envs):
-            if env_idx not in env_idx_list:
+            if env_idx not in env_idx_set:
                 meta_ctrl = []
             else:
                 raw_ctrl = self.control_queue[env_idx].pop()
-                meta_ctrl_dict = raw_ctrl.get_action(self.robot_manager, env_idx)
+                meta_ctrl_dict = raw_ctrl.get_action(
+                    self.robot_manager, env_idx, prefetched_gripper=prefetched_gripper
+                )
                 prev = self.prev_control[env_idx]
                 for key in obs_list:
                     val = meta_ctrl_dict[key]
