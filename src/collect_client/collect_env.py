@@ -23,7 +23,14 @@ from src.eval_client.traj_recorder import TrajRecorder
 from utils.cluttered_generator import UnStableError
 
 
-def _expand_control_info(env, control_info: dict, env_idx: int):
+def _expand_control_info(
+    env,
+    control_info: dict,
+    env_idx: int,
+    *,
+    prefetched_joints: dict | None = None,
+    prefetched_grippers: dict | None = None,
+):
     """Expand one 25Hz control target into per-substep control dicts using the
     same 8:2 interpolation convention as the eval client."""
     interpolation_nums = int(env.obs_manager.collect_interval)
@@ -41,7 +48,10 @@ def _expand_control_info(env, control_info: dict, env_idx: int):
         key_name = env.robot_manager.process_name(robot.arm_name)
         if key_name in control_info:
             position = control_info[key_name]["position"]
-            current_position = env.robot_manager.get_joint(robot, env_idx_list=[env_idx])[env_idx]
+            if prefetched_joints is not None and id(robot) in prefetched_joints:
+                current_position = prefetched_joints[id(robot)][env_idx]
+            else:
+                current_position = env.robot_manager.get_joint(robot, env_idx_list=[env_idx])[env_idx]
             if current_position is not None:
                 current_arr = np.asarray(current_position)
                 target_arr = np.asarray(position)
@@ -55,9 +65,12 @@ def _expand_control_info(env, control_info: dict, env_idx: int):
         key_name = env.robot_manager.process_name(robot.gripper_name)
         if key_name in control_info and robot.ee_type == "gripper":
             position = control_info[key_name]["position"][0]
-            current_position = env.robot_manager.get_end_effector_real_val(
-                robot, env_idx_list=[env_idx]
-            )[env_idx][0]
+            if prefetched_grippers is not None and id(robot) in prefetched_grippers:
+                current_position = prefetched_grippers[id(robot)][env_idx][0]
+            else:
+                current_position = env.robot_manager.get_end_effector_real_val(
+                    robot, env_idx_list=[env_idx]
+                )[env_idx][0]
             if current_position is not None:
                 scale = robot.gripper_scale
                 mimic = robot.gripper_move["mimic"]
