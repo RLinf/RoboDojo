@@ -79,6 +79,7 @@ class GeometryObject(SingleGeometryPrim):
         env_id = self._extract_env_id_from_prim_path()
         if env_id is None:
             raise ValueError(f"Could not extract env_id from prim path: {self._prim_path}")
+        self._collision_enabled = bool(collision)
         self.default_pos = default_pos
         self.default_ori = default_ori
         self.scale = scale
@@ -314,7 +315,44 @@ class GeometryObject(SingleGeometryPrim):
         except Exception as e:
             print(f"Warning: Failed to hide prim {prim_path}: {e}")
 
+    def show_prim(self, prim_path: str):
+        """Restore a hidden prim's visibility to inherited."""
+        try:
+            path = Sdf.Path(prim_path)
+            prim = self.stage.GetPrimAtPath(path)
+            if not prim.IsValid():
+                return
+            visibility_attribute = prim.GetAttribute("visibility")
+            if visibility_attribute is None:
+                imageable = UsdGeom.Imageable(prim)
+                if imageable:
+                    imageable.MakeVisible()
+            else:
+                visibility_attribute.Set("inherited")
+        except Exception as e:
+            print(f"Warning: Failed to show prim {prim_path}: {e}")
+
+    def revive(self, inst_name: str, inst_config, default_pos, default_ori, scale):
+        """Reactivate a pooled GeometryObject for a new episode without reloading USD."""
+        self.instance_name = inst_name
+        self.instance_config = inst_config
+        self.visual_config = self.instance_config.get("visual", {})
+        self.physics_config = self.instance_config.get("physics", {})
+        self.default_pos = default_pos
+        self.default_ori = default_ori
+        self.scale = scale
+        visible = self.visual_config.get("visible", True)
+        if self._collision_enabled:
+            self._geometry_prim_view.enable_collision()
+        self._geometry_prim_view.set_visibilities([visible])
+        if visible:
+            self.show_prim(self._prim_path)
+        else:
+            self.hide_prim(self._prim_path)
+        self.apply_saved_pose()
+
     def destroy(self):
         self._geometry_prim_view.disable_collision()
         self._geometry_prim_view.set_visibilities([False])
         self.hide_prim(self._prim_path)
+        self.set_local_pose(translation=(100000.0, 100000.0, 100000.0), orientation=self.default_ori)
