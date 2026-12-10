@@ -80,14 +80,14 @@ def _build_slim_physx_caps(num_envs: int) -> dict[str, int]:
         return dict(_SINGLE_ENV_PHYSX_CAPS)
     scale = max(1, (int(num_envs) + 7) // 8)
     return {
-        "gpu_max_rigid_contact_count": 1048576 * scale,
-        "gpu_max_rigid_patch_count": 40960 * scale,
-        "gpu_found_lost_pairs_capacity": 262144 * scale,
-        "gpu_found_lost_aggregate_pairs_capacity": 1048576 * scale,
-        "gpu_total_aggregate_pairs_capacity": 262144 * scale,
-        "gpu_collision_stack_size": 33554432 * scale,
-        "gpu_heap_capacity": 33554432 * scale,
-        "gpu_temp_buffer_capacity": 8388608 * scale,
+        "gpu_max_rigid_contact_count": 4194304 * scale,
+        "gpu_max_rigid_patch_count": 524288 * scale,
+        "gpu_found_lost_pairs_capacity": 4194304 * scale,
+        "gpu_found_lost_aggregate_pairs_capacity": 4194304 * scale,
+        "gpu_total_aggregate_pairs_capacity": 1048576 * scale,
+        "gpu_collision_stack_size": 67108864 * scale,
+        "gpu_heap_capacity": 67108864 * scale,
+        "gpu_temp_buffer_capacity": 16777216 * scale,
         "gpu_max_soft_body_contacts": 1024,
         "gpu_max_particle_contacts": 1024,
     }
@@ -243,6 +243,9 @@ def _build_env_cfg(args: Any) -> Any:
     collect_cfg["num_envs"] = args.num_envs
     collect_cfg["device_id"] = args.cuda_device
     collect_cfg["save_dir"] = args.save_dir
+    layout_set = getattr(args, "layout_set", None)
+    if layout_set is not None:
+        collect_cfg["seed"] = int(layout_set)
     camera_cfg = load_yaml(
         os.path.join(ENV_CONFIG_PATH, "camera", collect_cfg["config"]["camera"] + ".yml")
     )
@@ -437,6 +440,7 @@ class NativeEnv:
         args.lazy_planner = bool(task_config.get("lazy_planner", False))
         args.slim_physx = bool(task_config.get("slim_physx", True))
         args.use_fabric = bool(task_config.get("use_fabric", False))
+        args.layout_set = task_config.get("layout_set", None)
         self.app = AppLauncher(args).app
         try:
             # The source tree imports Isaac modules, so import it only after launch.

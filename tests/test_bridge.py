@@ -797,8 +797,10 @@ def test_slim_physx_caps_scaling():
     c8 = bridge._build_slim_physx_caps(8)
     c16 = bridge._build_slim_physx_caps(16)
     assert c1["gpu_max_rigid_contact_count"] == 524288
-    assert c8["gpu_max_rigid_contact_count"] == 1048576
-    assert c16["gpu_max_rigid_contact_count"] == 2097152
+    assert c8["gpu_max_rigid_contact_count"] == 4194304
+    assert c16["gpu_max_rigid_contact_count"] == 8388608
+    assert c8["gpu_max_rigid_patch_count"] == 524288
+    assert c16["gpu_max_rigid_patch_count"] == 1048576
 
 
 def test_single_cohort_uses_remote_worker_and_headless_kit_flags(monkeypatch, tmp_path):
