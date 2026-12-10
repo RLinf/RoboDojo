@@ -123,6 +123,17 @@ class BatchMotionController:
             self._get_batched_ik_solver(robot, planner)
         self._ik_prewarmed = True
 
+    @staticmethod
+    def _gripper_target_m(robot: Any, opening: float) -> float:
+        """Convert normalized gripper opening in [0, 1] to physical joint target in meters."""
+        val = float(np.clip(opening, 0.0, 1.0))
+        lower, upper = float(robot.gripper_scale[0]), float(robot.gripper_scale[1])
+        gripper_move = getattr(robot, "gripper_move", None) or {}
+        sign = gripper_move.get("sign", 1)
+        if sign == 1:
+            return val * (upper - lower) + lower
+        return (1.0 - val) * (upper - lower) + lower
+
     def sync_from_sim(self) -> None:
         """Synchronize held joint/gripper targets from current simulator state after reset."""
         manager = self.env.robot_manager
@@ -132,18 +143,31 @@ class BatchMotionController:
                 np.asarray(joints_map[i], dtype=np.float32).copy() for i in self.all_env_ids
             ]
             fingers_map = manager.get_end_effector_real_val(robot, self.all_env_ids)
-            lower, upper = robot.gripper_scale
-            span = max(float(upper - lower), 1e-9)
-            self.grip_commands[arm] = [
+            lower, upper = float(robot.gripper_scale[0]), float(robot.gripper_scale[1])
+            span = max(upper - lower, 1e-9)
+            gripper_move = getattr(robot, "gripper_move", None) or {}
+            sign = gripper_move.get("sign", 1)
+            raw_open = [
                 float(np.clip((float(fingers_map[i][0]) - lower) / span, 0.0, 1.0))
                 for i in self.all_env_ids
             ]
+            self.grip_commands[arm] = raw_open if sign == 1 else [1.0 - v for v in raw_open]
 
-    def states(self) -> list[dict[str, dict[str, float]]]:
-        """Return PEAR-rounded state dictionaries for every slot in the cohort."""
-        return [
-            self.state_of_quantities(q) for q in self._measured_quantities_batch(self.all_env_ids)
-        ]
+    def states(self) -> list[dict[str, dict[str, float]] | None]:
+        """Return PEAR-rounded state dicts per slot (``None`` for non-finite poses)."""
+        poses, nonfinite = self._measured_tool_poses_batch_checked(self.all_env_ids)
+        fingers = self._fingers_batch(self.all_env_ids)
+        out: list[dict[str, dict[str, float]] | None] = []
+        for i in self.all_env_ids:
+            if i in nonfinite:
+                out.append(None)
+                continue
+            qty = self.quantities(
+                {arm: poses[arm][i] for arm in self.ARMS},
+                {arm: [float(x) for x in fingers[arm][i]] for arm in self.ARMS},
+            )
+            out.append(self.state_of_quantities(qty))
+        return out
 
     def _ensure_planner(self, robot: Any) -> Any:
         manager = self.env.robot_manager
@@ -498,7 +522,7 @@ class BatchMotionController:
                         "velocity": 0,
                     }
                     ctrl_info[grip_key] = {
-                        "position": [self.grip_commands[arm][i]],
+                        "position": [self._gripper_target_m(robot, self.grip_commands[arm][i])],
                         "velocity": 0,
                     }
                 seqs.append(
@@ -518,26 +542,52 @@ class BatchMotionController:
                 self.env.step(running)
 
             self.env.reward_manager.step(running)
-            step_rewards = self.env.reward_manager.get_reward(final_check=True)
+            step_rewards = self.env.reward_manager.get_reward(final_check=False)
             unstable_set = set(getattr(self.env, "unstable_envs", ()))
+            # Evaluate final_check_list only for slots that reached timeout or task failure
+            # without mutating active mid-episode slots in the same cohort.
+            final_check_list = getattr(self.env.reward_manager, "final_check_list", None)
+            if final_check_list is not None:
+                need_recheck = False
+                for i in running:
+                    is_final = int(self.env.take_action_cnt[i]) >= self.step_limit or not bool(
+                        self.env.success[i]
+                    )
+                    if (
+                        is_final
+                        and i < len(final_check_list)
+                        and final_check_list[i]
+                        and self.env.reward_manager.func_parser._check_env_success(i)
+                        and all(
+                            self.env.reward_manager.check_once(chk, i)
+                            for chk in final_check_list[i][0]
+                        )
+                    ):
+                        final_check_list[i].pop(0)
+                        need_recheck = True
+                if need_recheck:
+                    step_rewards = self.env.reward_manager.get_reward(final_check=False)
             physx_s += time.perf_counter() - t_physx
 
             # Read updated tool poses and fingers once across all running slots.
             t_state = time.perf_counter()
-            tool_poses_all = self._measured_tool_poses_batch(running)
+            tool_poses_all, nonfinite_slots = self._measured_tool_poses_batch_checked(running)
             fingers_all = self._fingers_batch(running)
             state_s += time.perf_counter() - t_state
 
             next_running: list[int] = []
             for i in running:
                 r = float(step_rewards[i])
-                scene_unstable = i in unstable_set
+                scene_unstable = (i in unstable_set) or (i in nonfinite_slots)
                 succeeded = (not scene_unstable) and bool(r > 1.0 - 1e-3)
                 timed_out = int(self.env.take_action_cnt[i]) >= self.step_limit
                 ended_flag = bool(self.env.end_flag[i])
-                ep_done = succeeded or timed_out or ended_flag or scene_unstable
+                task_failed = not bool(self.env.success[i])
+                ep_done = succeeded or timed_out or ended_flag or task_failed or scene_unstable
 
                 if ep_done:
+                    self.env.end_flag[i] = True
+                    self.env.success[i] = succeeded
                     terminated_batch[i] = succeeded
                     truncated_batch[i] = not succeeded
                     if scene_unstable:
@@ -621,12 +671,27 @@ class BatchMotionController:
     def _gripper_done(
         self, arm: str, env_idx: int, finger_joints: np.ndarray, still_step_n: int
     ) -> bool:
-        lower, upper = self.robots[arm].gripper_scale
-        opening = lower + self.grip_commands[arm][env_idx] * (upper - lower)
+        opening = self._gripper_target_m(self.robots[arm], self.grip_commands[arm][env_idx])
         return (
             still_step_n >= self.GRIP_STILL_STEP_N
             or abs(float(finger_joints[0]) - opening) <= self.GRIP_TOL_M
         )
+
+    def _measured_tool_poses_batch_checked(
+        self, env_ids: list[int]
+    ) -> tuple[dict[str, dict[int, list[float]]], set[int]]:
+        manager = self.env.robot_manager
+        out: dict[str, dict[int, list[float]]] = {arm: {} for arm in self.robots}
+        nonfinite: set[int] = set()
+        for arm, robot in self.robots.items():
+            raw = manager.get_real_endpose(robot, env_ids)
+            for i in env_ids:
+                arr = np.asarray(raw[i], dtype=np.float64)
+                if not np.all(np.isfinite(arr)) or float(np.linalg.norm(arr[3:])) == 0.0:
+                    nonfinite.add(i)
+                else:
+                    out[arm][i] = self.tool_pose_of_link(arr)
+        return out, nonfinite
 
     def _measured_tool_poses_batch(self, env_ids: list[int]) -> dict[str, dict[int, list[float]]]:
         manager = self.env.robot_manager
