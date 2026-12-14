@@ -31,6 +31,8 @@ class CuroboPlanner:
         dt=None,
         yml_path=None,
         table_height=0.74,
+        ik_only: bool = False,
+        ik_max_batch_size: int = 1,
     ):
         if yml_path is not None:
             self.yml_path = yml_path
@@ -73,6 +75,35 @@ class CuroboPlanner:
 
         self.use_graph_planner = False
         self._batch_max_size = int(BATCH_NUM)
+        self._ik_max_batch_size = max(1, int(ik_max_batch_size))
+
+        if ik_only:
+            self.motion_planner = None
+            self.motion_planner_batch = None
+            self.ik_solver = InverseKinematics(self._build_ik_cfg(self._ik_max_batch_size))
+            planner_joint_names = list(self.ik_solver.joint_names)
+            if planner_joint_names != self.cspace_joint_names:
+                new_retract = np.zeros(len(planner_joint_names), dtype=np.float32)
+                for i, name in enumerate(planner_joint_names):
+                    if name in self.cspace_joint_names:
+                        new_retract[i] = self.cspace_retract_config[
+                            self.cspace_joint_names.index(name)
+                        ]
+                self.cspace_joint_names = planner_joint_names
+                self.cspace_retract_config = new_retract
+                self._active_to_cspace_idx = [
+                    planner_joint_names.index(n) for n in self.active_joints_name
+                ]
+            self.tool_frames = list(self.ik_solver.tool_frames)
+            if not self.tool_frames:
+                raise ValueError("No tool_frames found in curobo robot configuration.")
+            self.ee_link = self.tool_frames[0]
+            self._default_tool_pose_criteria = {
+                f: ToolPoseCriteria(device_cfg=self.device_cfg) for f in self.tool_frames
+            }
+            if self.use_cuda_graph:
+                self._prewarm_ik_solver()
+            return
 
         self.motion_planner = MotionPlanner(self._build_motion_planner_cfg(1))
         self.motion_planner.warmup(enable_graph=self.use_graph_planner, num_warmup_iterations=5)
@@ -94,7 +125,7 @@ class CuroboPlanner:
             raise ValueError("No tool_frames found in curobo robot configuration.")
 
         self.ee_link = self.tool_frames[0]
-        self.ik_solver = InverseKinematics(self._build_ik_cfg())
+        self.ik_solver = InverseKinematics(self._build_ik_cfg(self._ik_max_batch_size))
         self._default_tool_pose_criteria = {f: ToolPoseCriteria(device_cfg=self.device_cfg) for f in self.tool_frames}
 
         # Pre-compute pad-slot tensors for BatchMotionPlanner.plan_pose
@@ -106,11 +137,11 @@ class CuroboPlanner:
 
     def __del__(self):
         try:
-            if hasattr(self, "ik_solver"):
+            if getattr(self, "ik_solver", None) is not None:
                 self.ik_solver.destroy()
-            if hasattr(self, "motion_planner"):
+            if getattr(self, "motion_planner", None) is not None:
                 self.motion_planner.destroy()
-            if hasattr(self, "motion_planner_batch"):
+            if getattr(self, "motion_planner_batch", None) is not None:
                 self.motion_planner_batch.destroy()
         except Exception:
             pass
@@ -563,7 +594,7 @@ class CuroboPlanner:
             cfg.graph_planner_config = None
         return cfg
 
-    def _build_ik_cfg(self):
+    def _build_ik_cfg(self, max_batch_size: int = 1):
         return InverseKinematicsCfg.create(
             robot=self.robot_cfg,
             scene_model=self.scene_model,
@@ -574,7 +605,7 @@ class CuroboPlanner:
             orientation_tolerance=0.02,
             self_collision_check=True,
             use_cuda_graph=self.use_cuda_graph,
-            max_batch_size=1,
+            max_batch_size=max(1, int(max_batch_size)),
             multi_env=False,
             max_goalset=1,
         )
@@ -599,6 +630,41 @@ class CuroboPlanner:
         self._batch_pad_position = retract_pos
         self._batch_pad_goal_position = retract_goal.position
         self._batch_pad_goal_quaternion = retract_goal.quaternion
+
+    def _prewarm_ik_solver(self):
+        """Capture CUDA graphs for both LM seed and LBFGS optimizer stages at init."""
+        try:
+            batch_size = self._ik_max_batch_size
+            retract = self.ik_solver.default_joint_state.position.view(1, -1).repeat(batch_size, 1)
+            ik_js = JointState.from_position(
+                retract,
+                joint_names=list(self.ik_solver.joint_names),
+            )
+            ik_kin = self.ik_solver.compute_kinematics(ik_js)
+            ik_goal = GoalToolPose.from_poses(
+                ik_kin.tool_poses.to_dict(),
+                ordered_tool_frames=list(self.ik_solver.tool_frames),
+                num_goalset=1,
+            )
+            # 1) Warm LM seed solver + metrics_rollout + early-exit path.
+            self.ik_solver.solve_pose(
+                goal_tool_poses=ik_goal,
+                current_state=ik_js,
+                return_seeds=32,
+            )
+            # 2) Force LBFGS optimizer stage once so first non-early-exit pose never stalls.
+            prev_exit = self.ik_solver.config.exit_early
+            try:
+                self.ik_solver.config.exit_early = False
+                self.ik_solver.solve_pose(
+                    goal_tool_poses=ik_goal,
+                    current_state=ik_js,
+                    return_seeds=32,
+                )
+            finally:
+                self.ik_solver.config.exit_early = prev_exit
+        except Exception:
+            pass
 
     def _prewarm_alternate_modes(self):
         """Force first-time CUDA graph capture for solve modes warmup() skips.

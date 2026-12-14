@@ -255,7 +255,7 @@ def safe_deepcopy_keep_callable(obj):
     For other objects, deepcopy is attempted first; if it fails, the original
     object is returned.
     """
-    if callable(obj):
+    if obj is None or isinstance(obj, (str, int, float, bool)) or callable(obj):
         return obj
     elif isinstance(obj, dict):
         return {k: safe_deepcopy_keep_callable(v) for k, v in obj.items()}
@@ -272,12 +272,15 @@ def safe_deepcopy_keep_callable(obj):
             return obj
 
 
+_USD_LINK_MATRIX_CACHE: dict[tuple[str, str], np.ndarray] = {}
+
+
 def _get_link_matrix_from_usd(usd_path: str, link_name: str) -> np.ndarray:
     """Return the 4x4 transform of `link_name` relative to the asset root
     at default joint positions, read directly from the USD file.
     Results are cached to avoid repeated file I/O.
     """
-    usd_link_matrix_cache = {}
+    usd_link_matrix_cache = _USD_LINK_MATRIX_CACHE
     cache_key = (usd_path, link_name)
     if cache_key in usd_link_matrix_cache:
         return usd_link_matrix_cache[cache_key]

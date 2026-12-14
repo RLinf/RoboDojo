@@ -401,12 +401,13 @@ class LayoutManager:
         if instance_type is None:
             print(f"Instance name {inst_name} not found in env {env_idx}.")
             return None
-        key = f"env{env_idx}_{instance_type}_{inst_name}"
-        result = self.scene_manager.get_objects(env_ids=[env_idx], object_name=inst_name, object_type=instance_type)
-        if len(result) == 0 or result.get(key) is None:
+        collections = self.scene_manager._get_object_collections_by_type(instance_type)
+        env_dict_list = collections.get(instance_type)
+        obj = env_dict_list[env_idx].get(inst_name) if env_dict_list and env_idx < len(env_dict_list) else None
+        if obj is None:
             print(f"Object {inst_name} of type {instance_type} not found in env {env_idx}.")
             return None
-        return result[key]
+        return obj
 
     def get_labels_by_prefix(self, env_idx, prefix):
         types = ["Rigid", "Geometry", "Articulation", "Garment", "Fluid"]
@@ -458,16 +459,15 @@ class LayoutManager:
             return None
         physics_type = self.instance_type_by_env[env_idx].get(inst_name, None)
         if physics_type:
-            _data = deepcopy(
-                self.object_records_by_type[physics_type.capitalize()].metadata_by_env[env_idx].get(inst_name, None)
+            _data = self.object_records_by_type[physics_type.capitalize()].metadata_by_env[env_idx].get(
+                inst_name, None
             )
-            if (
-                _data is not None
-                and "geometry" in _data
-                and ("oriented_bbox" in _data["geometry"])
-                and ("vertices" in _data["geometry"]["oriented_bbox"])
-            ):
-                return np.asarray(_data["geometry"]["oriented_bbox"]["vertices"], dtype=float).reshape(-1, 3)
+            if _data is not None:
+                geom = _data.get("geometry")
+                if geom is not None:
+                    oriented_bbox = geom.get("oriented_bbox")
+                    if oriented_bbox is not None and "vertices" in oriented_bbox:
+                        return np.asarray(oriented_bbox["vertices"], dtype=float).reshape(-1, 3)
         if getattr(obj, "get_bbox", None) is not None:
             return obj.get_bbox()
         return None

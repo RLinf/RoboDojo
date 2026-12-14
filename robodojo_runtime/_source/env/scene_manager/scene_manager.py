@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from copy import deepcopy
+import random
 from typing import Any, Dict, List
 
 from isaacsim.core.utils.prims import delete_prim, is_prim_path_valid
@@ -83,6 +84,10 @@ class SceneManager:
         self._tables: List[Any | None] = [None] * num_envs
         self._grounds: List[List[Ground]] = [[] for _ in range(num_envs)]
         self._lights: List[List[Light]] = [[] for _ in range(num_envs)]
+        self._room_sigs: List[Any] = [None] * num_envs
+        self._table_sigs: List[Any] = [None] * num_envs
+        self._ground_sigs: List[Any] = [None] * num_envs
+        self._reusable_pool: List[Dict[Any, List[Any]]] = [{} for _ in range(num_envs)]
 
         # Category counters managed by environment and category
         self._category_counters: Dict[int, Dict[str, int]] = {env_id: {} for env_id in range(num_envs)}
@@ -246,6 +251,41 @@ class SceneManager:
             self.clear_scene_objects(env_id, exclude_types=["articulation"])
             self.spawn_scene_objects(env_id, exclude_types=["articulation"])
 
+    @staticmethod
+    def _rigid_or_geometry_pool_key(obj_type: str, usd_path: str | None, inst_cfg: Dict[str, Any]):
+        if not usd_path or usd_path in PRIMITIVE_MAP:
+            return None
+        physics_cfg = inst_cfg.get("physics", {}) or {}
+        if obj_type == "rigid":
+            mass = min(float(physics_cfg.get("mass", 0.5)), 0.5)
+            if mass <= 0:
+                mass = 0.05
+            return (
+                "rigid",
+                str(usd_path),
+                mass,
+                float(physics_cfg.get("static_friction", 0.6)),
+                float(physics_cfg.get("dynamic_friction", 1.5)),
+                float(physics_cfg.get("restitution", 0.0)),
+            )
+        if obj_type == "geometry":
+            visual_cfg = inst_cfg.get("visual", {}) or {}
+            color = visual_cfg.get("color", None)
+            color_key = tuple(float(c) for c in color) if color is not None else None
+            collision_val = physics_cfg.get("collision")
+            collision = bool(collision_val) if collision_val is not None else False
+            return (
+                "geometry",
+                str(usd_path),
+                collision,
+                float(physics_cfg.get("static_friction", 0.0)),
+                float(physics_cfg.get("dynamic_friction", 0.0)),
+                float(physics_cfg.get("restitution", 0.5)),
+                color_key,
+                visual_cfg.get("visual_usd_path", None),
+            )
+        return None
+
     def spawn_category_objects(
         self,
         env_id: int,
@@ -278,6 +318,17 @@ class SceneManager:
             default_ori = inst_cfg.get("default_ori", (1.0, 0.0, 0.0, 0.0))
             scale = inst_cfg.get("scale", (1, 1, 1))
 
+            if self.device.type != "cuda" and obj_type in ("rigid", "geometry"):
+                pool_key = self._rigid_or_geometry_pool_key(obj_type, asset_to_spawn, inst_cfg)
+                bucket = self._reusable_pool[env_id].get(pool_key) if pool_key is not None else None
+                if bucket:
+                    obj = bucket.pop()
+                    if is_prim_path_valid(obj._prim_path):
+                        obj.revive(inst_name, inst_cfg, default_pos, default_ori, scale)
+                        inst_cfg["prim_path"] = obj._prim_path
+                        self.register_scene_object(inst_name, env_id, obj)
+                        continue
+
             obj = self.create_scene_object(
                 env_id,
                 asset_to_spawn,
@@ -288,6 +339,8 @@ class SceneManager:
                 scale,
             )
             if obj is not None:
+                if self.device.type != "cuda" and obj_type in ("rigid", "geometry"):
+                    obj._pool_key = self._rigid_or_geometry_pool_key(obj_type, asset_to_spawn, inst_cfg)
                 self.register_scene_object(inst_name, env_id, obj)
                 self.pending_initialization.append(obj)
 
@@ -427,6 +480,34 @@ class SceneManager:
         if ground_cfg is None:
             return
 
+        materials_cfg = ground_cfg.get("materials")
+        is_mat_random = (
+            bool(materials_cfg.get("random", False))
+            if isinstance(materials_cfg, (dict, DictConfig))
+            else False
+        )
+        ground_sig = (
+            str(ground_cfg.get("axis", "Z")).upper(),
+            tuple(float(v) for v in ground_cfg.get("default_pos", [0.0, 0.0, 0.0])),
+            tuple(float(v) for v in ground_cfg.get("base_color", [0.8, 0.8, 0.8])),
+            float(ground_cfg.get("thickness", 0.1)),
+            ground_cfg.get("geometry", "cube"),
+            str(ground_cfg.get("physics_material", {})),
+            str(materials_cfg),
+        )
+        if (
+            not is_mat_random
+            and self._grounds[env_id]
+            and self._ground_sigs[env_id] == ground_sig
+            and is_prim_path_valid(self._grounds[env_id][0].prim_path)
+        ):
+            existing = self._grounds[env_id][0]
+            if existing.use_material_randomization and existing.materials:
+                # Match Ground.__init__'s RNG draw so downstream layout seeds stay identical.
+                random.choice(existing.materials)
+            ground_cfg["prim_path"] = existing.prim_path
+            return
+
         self.delete_fixture_prims(env_id, "Ground")
 
         self._grounds[env_id].clear()
@@ -437,6 +518,7 @@ class SceneManager:
                 env_spacing=self.env_spacing,
             )
         )
+        self._ground_sigs[env_id] = ground_sig
 
     def reload_room(self, env_id: int):
         """Reset room for the specified environment.
@@ -451,6 +533,22 @@ class SceneManager:
         if room_cfg is None:
             return
 
+        room_sig = (
+            room_cfg["usd_path"],
+            bool(room_cfg.get("collision", True)),
+            tuple(float(v) for v in room_cfg.get("default_pos", [0.0, 0.0, 0.0])),
+            tuple(float(v) for v in room_cfg.get("default_ori", [1.0, 0.0, 0.0, 0.0])),
+            tuple(float(v) for v in room_cfg.get("scale", [1.0, 1.0, 1.0])),
+        )
+        existing = self._rooms[env_id]
+        if (
+            existing is not None
+            and self._room_sigs[env_id] == room_sig
+            and is_prim_path_valid(existing.prim_path)
+        ):
+            room_cfg["prim_path"] = existing.prim_path
+            return
+
         self.delete_fixture_prims(env_id, "Room")
 
         self._rooms[env_id] = Room(
@@ -458,6 +556,7 @@ class SceneManager:
             usd_path=room_cfg["usd_path"],
             instance_config=room_cfg,
         )
+        self._room_sigs[env_id] = room_sig
 
     def reload_table(self, env_id: int):
         """Reset table for the specified environment.
@@ -472,6 +571,24 @@ class SceneManager:
         if table_cfg is None:
             return
 
+        table_sig = (
+            table_cfg.get("mdl_path"),
+            table_cfg.get("mdl_name"),
+            bool(table_cfg.get("static", True)),
+            tuple(float(v) for v in table_cfg.get("scale", [1.0, 1.0, 1.0])),
+        )
+        existing = self._tables[env_id]
+        if (
+            existing is not None
+            and self._table_sigs[env_id] == table_sig
+            and is_prim_path_valid(existing.prim_path)
+        ):
+            existing.position = table_cfg.get("default_pos", [0.0, 0.0, 0.0])
+            existing.orientation = table_cfg.get("default_ori", [1.0, 0.0, 0.0, 0.0])
+            existing.instance_config = table_cfg
+            table_cfg["prim_path"] = existing.prim_path
+            return
+
         self.delete_fixture_prims(env_id, "Table")
 
         self._tables[env_id] = Table(
@@ -480,14 +597,19 @@ class SceneManager:
             instance_config=table_cfg,
             mdl_name=table_cfg["mdl_name"],
         )
+        self._table_sigs[env_id] = table_sig
 
     def delete_fixture_prims(self, env_id: int, types: str):
         env_root = self.env_roots[env_id]
         if types not in ["Table", "Room", "Light", "Ground"]:
             return
-        prim_path = f"{env_root}/{types}"
-        if is_prim_path_valid(prim_path):
-            delete_prim(prim_path)
+        paths = [f"{env_root}/{types}"]
+        if types == "Room":
+            # LayoutManager spawns rooms under "{env_root}/Rooms/...".
+            paths.append(f"{env_root}/Rooms")
+        for prim_path in paths:
+            if is_prim_path_valid(prim_path):
+                delete_prim(prim_path)
 
     def create_primitive_shape(
         self,
@@ -614,6 +736,10 @@ class SceneManager:
             self._rooms[env_id] = None
             self._tables[env_id] = None
             self._grounds[env_id].clear()
+            self._room_sigs[env_id] = None
+            self._table_sigs[env_id] = None
+            self._ground_sigs[env_id] = None
+            self._reusable_pool[env_id].clear()
 
         self._background = None
 
@@ -639,7 +765,7 @@ class SceneManager:
 
         for obj_dict in collections_to_clear:
             for obj_key, obj in list(obj_dict.items()):
-                self.delete_scene_object(obj)
+                self.delete_scene_object(obj, env_id=env_id)
                 del obj_dict[obj_key]
 
     def relocate_stale_objects(self, env_id: int, obj_types: List[str] = None):
@@ -661,11 +787,12 @@ class SceneManager:
                 for obj in obj_collection[env_id].values():
                     obj.relocate_offscreen()
 
-    def delete_scene_object(self, obj: Any):
+    def delete_scene_object(self, obj: Any, env_id: int | None = None):
         """Delete object based on its type using appropriate method.
 
         Args:
             obj: Object instance to delete
+            env_id: Owning environment index for CPU-mode pooling
         """
         if self.device.type == "cuda":
             if isinstance(obj, GarmentObject):
@@ -690,6 +817,9 @@ class SceneManager:
         else:
             if isinstance(obj, RigidObject) or isinstance(obj, GeometryObject):
                 obj.destroy()
+                pool_key = getattr(obj, "_pool_key", None)
+                if env_id is not None and pool_key is not None:
+                    self._reusable_pool[env_id].setdefault(pool_key, []).append(obj)
             elif isinstance(obj, GarmentObject):
                 if hasattr(obj, "usd_prim_path") and is_prim_path_valid(obj.usd_prim_path):
                     delete_prim(obj.usd_prim_path)

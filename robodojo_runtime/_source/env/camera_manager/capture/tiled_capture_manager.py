@@ -156,6 +156,12 @@ class TiledCaptureManager:
                     pre_allocated_out = self._output_buffers[cam_id][annotator_name]
 
                 out, info = self.tiled_cameras[cam_id].get_data(annotator_name, out=pre_allocated_out)
+                if isinstance(info, dict) and info.pop("_empty", False) and self.sim is not None:
+                    for _ in range(5):
+                        self.sim.sim.render()
+                        out, info = self.tiled_cameras[cam_id].get_data(annotator_name, out=pre_allocated_out)
+                        if not (isinstance(info, dict) and info.pop("_empty", False)):
+                            break
 
                 # Convert out to numpy if it's a warp array (only convert once, reuse buffer)
                 if hasattr(out, "numpy"):
@@ -173,14 +179,53 @@ class TiledCaptureManager:
             data.append(cam_data)
         return data
 
+    def _current_camera_prim_paths(self) -> List[List[str]]:
+        return [[camera.prim_path for camera in self.cameras[env_id]] for env_id in range(self.num_envs)]
+
+    def _cleanup_cameras(self):
+        """Detach annotators, destroy render products, and clear camera state before re-init."""
+        for camera in self.tiled_cameras:
+            annotators = getattr(camera, "_annotators", None)
+            rp_path = getattr(camera, "_render_product_path", None)
+            if annotators and rp_path is not None:
+                for annotator in list(annotators.values()):
+                    try:
+                        annotator.detach([rp_path])
+                    except Exception:
+                        pass
+                annotators.clear()
+        for rp in self.tiled_render_products:
+            try:
+                rp.destroy()
+            except Exception:
+                pass
+        self.tiled_render_products.clear()
+        self.tiled_cameras.clear()
+        self.annotator.clear()
+        self.annotator_type.clear()
+        self.annotator_device.clear()
+        self._output_buffers.clear()
+        self.camera_prim_paths.clear()
+
     def reset(
         self,
     ):
         """
-        Soft Reset do not need to reset the replicator writer and camera.
-        Only Hard Reset need which means if we reset simulation backend we need to initialize camera again
-        Since Render product change, we also need to attch a new writer maybe
+        Reuse initialized tiled render products when camera paths are unchanged
+        so soft resets avoid destructive CameraView/Replicator rebuild churn.
         """
+        if len(self.cameras) == 0:
+            self.cameras = self.camera_manager.cameras
+            self.camera_names = self.camera_manager.camera_names
+        if self.cameras:
+            self.num_cams = len(self.cameras[0])
+        if (
+            self.tiled_cameras
+            and self.camera_prim_paths
+            and self._current_camera_prim_paths() == self.camera_prim_paths
+        ):
+            return
+        self._cleanup_cameras()
         self.init_cameras()
 
     def destroy(self):
@@ -188,14 +233,7 @@ class TiledCaptureManager:
         Destroy the capture manager.
         This function will be called when we close the environment.
         """
-
-        self.annotator.clear()
-        self.annotator_type.clear()
-        self.annotator_device.clear()
-        self.tiled_cameras.clear()
+        self._cleanup_cameras()
         self.cameras.clear()
         self.camera_names.clear()
         self.sim = None
-        for rp in self.tiled_render_products:
-            rp.destroy()
-        self.camera_prim_paths.clear()

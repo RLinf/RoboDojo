@@ -245,9 +245,50 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         if self._default_angular_velocity is not None:
             self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
 
+    def show_prim(self, prim_path: str):
+        """Restore a hidden prim's visibility to inherited."""
+        try:
+            path = Sdf.Path(prim_path)
+            prim = self.stage.GetPrimAtPath(path)
+            if not prim.IsValid():
+                return
+            visibility_attribute = prim.GetAttribute("visibility")
+            if visibility_attribute is None:
+                imageable = UsdGeom.Imageable(prim)
+                if imageable:
+                    imageable.MakeVisible()
+            else:
+                visibility_attribute.Set("inherited")
+        except Exception as e:
+            print(f"Warning: Failed to show prim {prim_path}: {e}")
+
+    def revive(self, inst_name: str, inst_config, default_pos, default_ori, scale):
+        """Reactivate a pooled RigidObject for a new episode without reloading USD."""
+        self.instance_name = inst_name
+        self.model_name, self.model_id = LayoutManager.decode_inst_name(inst_name)
+        self.instance_config = inst_config
+        self.visual_config = self.instance_config.get("visual", {})
+        self.physics_config = self.instance_config.get("physics", {})
+        self.default_pos = default_pos
+        self.default_ori = default_ori
+        self.scale = scale
+        self.visible = self.visual_config.get("visible", True)
+        self._rigid_prim_view.enable_gravities()
+        if self._geometry_prim_view._collision_apis[0] is not None:
+            self._geometry_prim_view.enable_collision()
+        self._rigid_prim_view.set_visibilities([self.visible])
+        self._geometry_prim_view.set_visibilities([self.visible])
+        if self.visible:
+            self.show_prim(self._prim_path)
+        else:
+            self.hide_prim(self._prim_path)
+        self.apply_saved_pose()
+
     def destroy(self):
         self._rigid_prim_view.disable_gravities()
         self._geometry_prim_view.disable_collision()
         self._rigid_prim_view.set_visibilities([False])
         self._geometry_prim_view.set_visibilities([False])
         self.hide_prim(self._prim_path)
+        self.set_local_pose(translation=(100000.0, 100000.0, 100000.0), orientation=self.default_ori)
+        self._apply_default_velocities()
