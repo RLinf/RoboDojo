@@ -117,6 +117,32 @@ class CuroboPlanner:
         except Exception:
             pass
 
+    def set_world_obstacles(self, cuboids):
+        """Add obstacle cuboids to the planner's collision world and rebuild
+        the motion planners (additive; the existing table is kept).
+
+        Args:
+            cuboids: iterable of {"name": str, "dims": [dx,dy,dz],
+                "pose": [x,y,z,qw,qx,qy,qz]} in the planner world (env) frame.
+        """
+        scene_model = deepcopy(self.scene_model)
+        cuboid_dict = dict(scene_model.get("cuboid", {}))
+        for item in cuboids:
+            cuboid_dict[str(item["name"])] = {
+                "dims": [float(v) for v in item["dims"]],
+                "pose": [float(v) for v in item["pose"]],
+            }
+        scene_model["cuboid"] = cuboid_dict
+        self.scene_model = scene_model
+
+        self.motion_planner = MotionPlanner(self._build_motion_planner_cfg(1))
+        self.motion_planner.warmup(enable_graph=self.use_graph_planner, num_warmup_iterations=5)
+        self.motion_planner_batch = BatchMotionPlanner(self._build_motion_planner_cfg(self._batch_max_size))
+        self.motion_planner_batch.warmup(enable_graph=self.use_graph_planner, num_warmup_iterations=5)
+        self._build_batch_pad_templates()
+        if self.use_cuda_graph:
+            self._prewarm_alternate_modes()
+
     def _build_cspace_joint_values(self, active_joint_values):
         active_joint_values = self._extract_active_joint_values(active_joint_values)
         full_joint_values = self.cspace_retract_config.copy()
@@ -342,6 +368,7 @@ class CuroboPlanner:
         target_ee_pose,
         real_robot_pose,
         num_seeds: int = 32,
+        return_seeds: int = 1,
     ):
         target_pose = deepcopy(target_ee_pose)
         target_pose = calculate_target_pose(real_robot_pose, self.robot_origin_pose, target_pose)
@@ -361,7 +388,7 @@ class CuroboPlanner:
         ik_result = self.ik_solver.solve_pose(
             goal_tool_poses=goal_tool_poses,
             current_state=current_state,
-            return_seeds=1,
+            return_seeds=return_seeds,
         )
 
         if ik_result.success is None or not self._is_success(ik_result.success):
@@ -376,37 +403,51 @@ class CuroboPlanner:
         # nor cspace order.  Always do a name-based lookup against
         # ``js_solution.joint_names`` when it's attached.  Fall back to the
         # by-length heuristic only if the names are missing.
-        joint_solution = np.asarray(ik_result.js_solution.position.detach().cpu())
-        while joint_solution.ndim > 1:
-            joint_solution = joint_solution[0]
-        dof = joint_solution.shape[0]
-        n_active = len(self.active_joints_name)
-        n_cspace = len(self.cspace_joint_names)
-        js_names = list(getattr(ik_result.js_solution, "joint_names", None) or [])
+        sol_raw = np.asarray(ik_result.js_solution.position.detach().cpu())
+        # possible shapes: (dof,), (N, dof), (batch, N, dof), (batch, dof)
+        while sol_raw.ndim > 2:
+            sol_raw = sol_raw[0]
+        if sol_raw.ndim == 2 and sol_raw.shape[0] > 1:
+            sols = [sol_raw[i] for i in range(min(return_seeds, sol_raw.shape[0]))]
+        else:
+            sols = [sol_raw.reshape(-1)]
 
-        if len(js_names) == dof:
-            try:
-                indices = [js_names.index(n) for n in self.active_joints_name]
-            except ValueError as exc:
+        def _remap(sol):
+            dof = sol.shape[0]
+            n_active = len(self.active_joints_name)
+            n_cspace = len(self.cspace_joint_names)
+            js_names = list(getattr(ik_result.js_solution, "joint_names", None) or [])
+            if len(js_names) == dof:
+                try:
+                    indices = [js_names.index(n) for n in self.active_joints_name]
+                except ValueError as exc:
+                    raise ValueError(
+                        f"IK solution joint_names {js_names} do not contain all "
+                        f"active joints {self.active_joints_name}: {exc}"
+                    ) from None
+                return sol[indices]
+            if dof == n_cspace:
+                return sol[self._active_to_cspace_idx]
+            if dof != n_active:
                 raise ValueError(
-                    f"IK solution joint_names {js_names} do not contain all "
-                    f"active joints {self.active_joints_name}: {exc}"
-                ) from None
-            joint_solution = joint_solution[indices]
-        elif dof == n_cspace:
-            joint_solution = joint_solution[self._active_to_cspace_idx]
-        elif dof != n_active:
-            raise ValueError(
-                "Unexpected IK solution dimension from curobo: "
-                f"got {dof}, expected either {n_active} active joints or "
-                f"{n_cspace} cspace joints (and no usable joint_names "
-                f"on js_solution)."
-            )
+                    "Unexpected IK solution dimension from curobo: "
+                    f"got {dof}, expected either {n_active} active joints or "
+                    f"{n_cspace} cspace joints (and no usable joint_names "
+                    f"on js_solution)."
+                )
+            return sol
 
+        solutions = [_remap(s) for s in sols]
+        if return_seeds <= 1:
+            return {
+                "status": "Success",
+                "joint_names": self.active_joints_name,
+                "joint_value": solutions[0],
+            }
         return {
             "status": "Success",
             "joint_names": self.active_joints_name,
-            "joint_value": joint_solution,
+            "joint_solutions": solutions,
         }
 
     def _trans_from_world_to_base(self, base_pose, target_pose):

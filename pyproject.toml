@@ -1,11 +1,61 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "robodojo"
-version = "0.2.0"
-description = "RoboDojo robot simulation benchmark (eval-only release)"
+name = "rlinf-robodojo-runtime"
+version = "0.3.0"
+description = "RoboDojo environment runtime for RLinf and RPent"
 readme = "README.md"
-requires-python = ">=3.11"
-license = "MIT"
-authors = [{ name = "RoboDojo Contributors" }]
+license = { file = "LICENSE" }
+requires-python = ">=3.11,<3.12"
+authors = [{ name = "RLinf Contributors" }]
+maintainers = [{ name = "RLinf Team" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: GPU :: NVIDIA CUDA :: 12",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+]
+dependencies = [
+    "isaacsim[all,extscache]==5.1.0",
+    "isaaclab @ git+https://github.com/yuechen0614/IsaacLab.git@main#subdirectory=source/isaaclab",
+    "isaaclab_assets @ git+https://github.com/yuechen0614/IsaacLab.git@main#subdirectory=source/isaaclab_assets",
+    "isaaclab_tasks @ git+https://github.com/yuechen0614/IsaacLab.git@main#subdirectory=source/isaaclab_tasks",
+    "torch==2.7.0",
+    "torchvision==0.22.0",
+    "torchaudio==2.7.0",
+    "nvidia-curobo[cu12] @ git+https://github.com/yuechen0614/curobo.git@main",
+    "tyro>=0.9.0",
+    "websockets>=12.0",
+    "numpy>=1.26.0",
+    "filelock>=3.13.1",
+    "warp-lang>=1.11.0",
+    "onnx>=1.18,<1.22",
+    "ipython<9",
+    "opencv-python-headless>=4.11.0.86",
+    "scipy>=1.15.3",
+    "transforms3d",
+    "shapely",
+    "omegaconf",
+    "h5py",
+]
+
+[project.urls]
+Homepage = "https://github.com/RoboDojo-Benchmark/RoboDojo"
+Upstream = "https://github.com/RoboDojo-Benchmark/RoboDojo"
+RLinf = "https://github.com/RLinf/RLinf"
+RPent = "https://github.com/RLinf/RPent"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+namespaces = false
+include = ["robodojo_runtime*"]
+exclude = ["robodojo_runtime._source*"]
 
 [tool.ruff]
 line-length = 120
@@ -20,6 +70,8 @@ extend-exclude = [
     "Assets",
     "logs",
     "scripts/logs",
+    "build",
+    "dist",
 ]
 
 [tool.ruff.lint]
@@ -49,7 +101,7 @@ ignore = [
 "utils/save_file.py" = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["env", "task", "utils", "src"]
+known-first-party = ["env", "task", "utils", "src", "robodojo_runtime"]
 combine-as-imports = true
 force-sort-within-sections = true
 

@@ -1,3 +1,5 @@
+import os
+
 from env.environment.task_env import TaskEnv
 from env.reward_manager.reward_manager import RewardManager
 
@@ -6,7 +8,8 @@ class StackBowlsCommon:
     def __init__(self, config, app, **kwargs):
         super().__init__(config, app, **kwargs)
         self.reward_manager = RewardManager(self.num_envs)
-        self.step_lim = 800
+        # Temporary bounded smoke override; unset keeps the official limit.
+        self.step_lim = int(os.environ.get("ROBODOJO_STEP_LIM", "800"))
 
     def _post_setup_scene(self, sim):
         super()._post_setup_scene(sim)
