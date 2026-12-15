@@ -42,6 +42,7 @@ class TiledCaptureManager:
         self.camera_names: List[List[str]] = camera_manager.camera_names
         self.tiled_cameras: List[CameraView] = []
         self.camera_prim_paths: List[List[str]] = []
+        self._bound_camera_ids: List[List[int]] = []
         # Pre-allocated output buffers for each camera and annotator to reduce memory allocation
         # Format: {cam_id: {annotator_name: wp.array}}
         self._output_buffers: dict = {}
@@ -58,11 +59,47 @@ class TiledCaptureManager:
 
     def _clear_tiled_cameras(self):
         """Release render products and annotators before rebuilding capture."""
+        # Phase 1: Detach all annotators before destroying any render product.
+        # HydraTexture.destroy() resets SyntheticData node graphs by path prefix,
+        # so destroying a render product before sibling annotators detach leaves
+        # stale entries in SyntheticData._activatedNodePaths.
+        render_products_to_destroy = []
+        seen_rp_ids = set()
         for tiled_camera in self.tiled_cameras:
             if tiled_camera is None:
                 continue
+            annotators = getattr(tiled_camera, "_annotators", None)
+            rp_path = getattr(tiled_camera, "_render_product_path", None)
+            rp = getattr(tiled_camera, "_render_product", None) or getattr(
+                tiled_camera, "_tiled_render_product", None
+            )
+            if rp_path is None and rp is not None:
+                rp_path = getattr(rp, "path", None)
+            if annotators and rp_path is not None:
+                for annotator in list(annotators.values()):
+                    try:
+                        annotator.detach([rp_path])
+                    except Exception:
+                        pass
+                annotators.clear()
+            if rp is not None and id(rp) not in seen_rp_ids:
+                seen_rp_ids.add(id(rp))
+                render_products_to_destroy.append(rp)
+            if hasattr(tiled_camera, "_render_product"):
+                tiled_camera._render_product = None
+            if hasattr(tiled_camera, "_render_product_path"):
+                tiled_camera._render_product_path = None
+            if hasattr(tiled_camera, "_tiled_render_product"):
+                tiled_camera._tiled_render_product = None
+        for rp in self.tiled_render_products:
+            if rp is not None and id(rp) not in seen_rp_ids:
+                seen_rp_ids.add(id(rp))
+                render_products_to_destroy.append(rp)
+
+        # Phase 2: Destroy all detached render products.
+        for rp in render_products_to_destroy:
             try:
-                tiled_camera._clean_up_tiled_sensor()
+                rp.destroy()
             except Exception:
                 pass
         self.tiled_cameras.clear()
@@ -72,6 +109,7 @@ class TiledCaptureManager:
         self.annotator_device.clear()
         self._output_buffers.clear()
         self.camera_prim_paths.clear()
+        self._bound_camera_ids.clear()
 
     def init_cameras(self):
         """
@@ -86,8 +124,10 @@ class TiledCaptureManager:
         self._clear_tiled_cameras()
         for env_id in range(self.num_envs):
             self.camera_prim_paths.append([])
+            self._bound_camera_ids.append([])
             for camera in self.cameras[env_id]:
                 self.camera_prim_paths[env_id].append(camera.prim_path)
+                self._bound_camera_ids[env_id].append(id(camera))
 
         for cam_id in range(self.num_cams):
             self.annotator.append([])
@@ -124,6 +164,7 @@ class TiledCaptureManager:
             height, width = camera_resolution[1], camera_resolution[0]
             tiled_camera = CameraView(
                 prim_paths_by_cam_id,
+                name=f"camera_prim_view_{cam_id}",
                 camera_resolution=[width, height],
                 output_annotators=self.annotator_type[cam_id],
             )
@@ -175,6 +216,12 @@ class TiledCaptureManager:
                     pre_allocated_out = self._output_buffers[cam_id][annotator_name]
 
                 out, info = self.tiled_cameras[cam_id].get_data(annotator_name, out=pre_allocated_out)
+                if isinstance(info, dict) and info.pop("_empty", False) and self.sim is not None:
+                    for _ in range(5):
+                        self.sim.sim.render()
+                        out, info = self.tiled_cameras[cam_id].get_data(annotator_name, out=pre_allocated_out)
+                        if not (isinstance(info, dict) and info.pop("_empty", False)):
+                            break
 
                 # Convert out to numpy if it's a warp array (only convert once, reuse buffer)
                 if hasattr(out, "numpy"):
@@ -202,6 +249,9 @@ class TiledCaptureManager:
             return False
         expected_paths = [[camera.prim_path for camera in cameras[env_id]] for env_id in range(self.num_envs)]
         if expected_paths != self.camera_prim_paths:
+            return False
+        expected_ids = [[id(camera) for camera in cameras[env_id]] for env_id in range(self.num_envs)]
+        if expected_ids != self._bound_camera_ids:
             return False
         for cam_id, tiled_camera in enumerate(self.tiled_cameras):
             if tiled_camera is None or getattr(tiled_camera, "_render_product", None) is None:

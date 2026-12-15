@@ -12,7 +12,7 @@ import numpy as np
 from omegaconf import DictConfig
 import omni.kit.commands
 import omni.usd
-from pxr import Sdf, UsdGeom, UsdPhysics, UsdShade
+from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 import torch
 
 from env.scene_manager.objects.physics_utils import (
@@ -28,6 +28,18 @@ class GeometryObject(SingleGeometryPrim):
     Represents static objects (e.g., rooms, walls, fixed structures) with collision detection,
     configured entirely through the provided configuration.
     """
+
+    _OFFSCREEN_SLOT_COUNTER = 0
+
+    @classmethod
+    def _allocate_offscreen_pos(cls) -> tuple[float, float, float]:
+        slot = cls._OFFSCREEN_SLOT_COUNTER
+        cls._OFFSCREEN_SLOT_COUNTER += 1
+        return (
+            150000.0 + (slot % 100) * 10.0,
+            150000.0 + ((slot // 100) % 100) * 10.0,
+            150000.0 + (slot // 10000) * 10.0,
+        )
 
     def __init__(
         self,
@@ -89,6 +101,7 @@ class GeometryObject(SingleGeometryPrim):
         env_id = self._extract_env_id_from_prim_path()
         if env_id is None:
             raise ValueError(f"Could not extract env_id from prim path: {self._prim_path}")
+        self._collision_enabled = bool(collision)
         self.default_pos = default_pos
         self.default_ori = default_ori
         self.scale = scale
@@ -327,7 +340,7 @@ class GeometryObject(SingleGeometryPrim):
                 print(f"Warning: Invalid prim path {prim_path}")
                 return
             visibility_attribute = prim.GetAttribute("visibility")
-            if visibility_attribute is None:
+            if not visibility_attribute or not visibility_attribute.IsValid():
                 imageable = UsdGeom.Imageable(prim)
                 if imageable:
                     imageable.MakeInvisible()
@@ -336,7 +349,75 @@ class GeometryObject(SingleGeometryPrim):
         except Exception as e:
             print(f"Warning: Failed to hide prim {prim_path}: {e}")
 
+    def show_prim(self, prim_path: str):
+        """Restore a hidden prim's visibility to inherited."""
+        try:
+            path = Sdf.Path(prim_path)
+            prim = self.stage.GetPrimAtPath(path)
+            if not prim.IsValid():
+                return
+            visibility_attribute = prim.GetAttribute("visibility")
+            if not visibility_attribute or not visibility_attribute.IsValid():
+                imageable = UsdGeom.Imageable(prim)
+                if imageable:
+                    imageable.MakeVisible()
+            else:
+                visibility_attribute.Set("inherited")
+        except Exception as e:
+            print(f"Warning: Failed to show prim {prim_path}: {e}")
+
+    def _disable_collision_tree(self):
+        """Disable CollisionAPI across the root prim and all descendants."""
+        disabled_paths = []
+        root_prim = self.stage.GetPrimAtPath(self._prim_path)
+        if root_prim and root_prim.IsValid():
+            for prim in Usd.PrimRange(root_prim):
+                if prim.HasAPI(UsdPhysics.CollisionAPI):
+                    col_api = UsdPhysics.CollisionAPI(prim)
+                    attr = col_api.GetCollisionEnabledAttr()
+                    if attr.Get() is not False:
+                        attr.Set(False)
+                        disabled_paths.append(str(prim.GetPath()))
+        self._disabled_collision_prim_paths = disabled_paths
+
+    def _restore_collision_tree(self):
+        """Re-enable CollisionAPI on descendants disabled during pooling."""
+        disabled_paths = getattr(self, "_disabled_collision_prim_paths", None)
+        if not disabled_paths:
+            return
+        for prim_path in disabled_paths:
+            prim = self.stage.GetPrimAtPath(prim_path)
+            if prim and prim.IsValid() and prim.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Set(True)
+        self._disabled_collision_prim_paths = []
+
+    def revive(self, inst_name: str, inst_config, default_pos, default_ori, scale):
+        """Reactivate a pooled GeometryObject for a new episode without reloading USD."""
+        self.instance_name = inst_name
+        self.instance_config = inst_config
+        self.visual_config = self.instance_config.get("visual", {})
+        self.physics_config = self.instance_config.get("physics", {})
+        self.default_pos = default_pos
+        self.default_ori = default_ori
+        self.scale = scale
+        visible = self.visual_config.get("visible", True)
+        self._restore_collision_tree()
+        if self._collision_enabled:
+            self._geometry_prim_view.enable_collision()
+        self._geometry_prim_view.set_visibilities([visible])
+        if visible:
+            self.show_prim(self._prim_path)
+        else:
+            self.hide_prim(self._prim_path)
+        self.apply_saved_pose()
+
     def destroy(self):
+        self._disable_collision_tree()
         self._geometry_prim_view.disable_collision()
         self._geometry_prim_view.set_visibilities([False])
         self.hide_prim(self._prim_path)
+        offscreen_pos = getattr(self, "_offscreen_pos", None)
+        if offscreen_pos is None:
+            offscreen_pos = self._allocate_offscreen_pos()
+            self._offscreen_pos = offscreen_pos
+        self.set_local_pose(translation=offscreen_pos, orientation=self.default_ori)

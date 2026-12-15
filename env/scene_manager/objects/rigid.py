@@ -31,6 +31,18 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
     Combines geometry (visual/collision) and rigid body dynamics.
     """
 
+    _OFFSCREEN_SLOT_COUNTER = 0
+
+    @classmethod
+    def _allocate_offscreen_pos(cls) -> tuple[float, float, float]:
+        slot = cls._OFFSCREEN_SLOT_COUNTER
+        cls._OFFSCREEN_SLOT_COUNTER += 1
+        return (
+            100000.0 + (slot % 100) * 10.0,
+            100000.0 + ((slot // 100) % 100) * 10.0,
+            100000.0 + (slot // 10000) * 10.0,
+        )
+
     def __init__(
         self,
         prim_path: str,
@@ -462,7 +474,7 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
 
             # Set visibility to invisible
             visibility_attribute = prim.GetAttribute("visibility")
-            if visibility_attribute is None:
+            if not visibility_attribute or not visibility_attribute.IsValid():
                 # Create the visibility attribute if it doesn't exist
                 imageable = UsdGeom.Imageable(prim)
                 if imageable:
@@ -564,9 +576,93 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         if self._default_angular_velocity is not None:
             self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
 
+    def show_prim(self, prim_path: str):
+        """Restore a hidden prim's visibility to inherited."""
+        try:
+            path = Sdf.Path(prim_path)
+            prim = self.stage.GetPrimAtPath(path)
+            if not prim.IsValid():
+                return
+            visibility_attribute = prim.GetAttribute("visibility")
+            if not visibility_attribute or not visibility_attribute.IsValid():
+                imageable = UsdGeom.Imageable(prim)
+                if imageable:
+                    imageable.MakeVisible()
+            else:
+                visibility_attribute.Set("inherited")
+        except Exception as e:
+            print(f"Warning: Failed to show prim {prim_path}: {e}")
+
+    def _disable_collision_tree(self):
+        """Disable CollisionAPI across the root prim and all descendants."""
+        disabled_paths = []
+        root_prim = self.stage.GetPrimAtPath(self._prim_path)
+        if root_prim and root_prim.IsValid():
+            for prim in Usd.PrimRange(root_prim):
+                if prim.HasAPI(UsdPhysics.CollisionAPI):
+                    col_api = UsdPhysics.CollisionAPI(prim)
+                    attr = col_api.GetCollisionEnabledAttr()
+                    if attr.Get() is not False:
+                        attr.Set(False)
+                        disabled_paths.append(str(prim.GetPath()))
+        self._disabled_collision_prim_paths = disabled_paths
+
+    def _restore_collision_tree(self):
+        """Re-enable CollisionAPI on descendants disabled during pooling."""
+        disabled_paths = getattr(self, "_disabled_collision_prim_paths", None)
+        if not disabled_paths:
+            return
+        for prim_path in disabled_paths:
+            prim = self.stage.GetPrimAtPath(prim_path)
+            if prim and prim.IsValid() and prim.HasAPI(UsdPhysics.CollisionAPI):
+                UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Set(True)
+        self._disabled_collision_prim_paths = []
+
+    def _sync_usd_local_pose(self, translation, orientation):
+        """Author local pose onto USD so Fabric resets do not snap pooled prims back."""
+        try:
+            self._geometry_prim_view.set_local_poses(
+                translations=np.asarray([translation], dtype=np.float32),
+                orientations=np.asarray([orientation], dtype=np.float32),
+            )
+        except Exception:
+            pass
+
+    def revive(self, inst_name: str, inst_config, default_pos, default_ori, scale):
+        """Reactivate a pooled RigidObject for a new episode without reloading USD."""
+        self.instance_name = inst_name
+        self.model_name, self.model_id = LayoutManager.decode_inst_name(inst_name)
+        self.instance_config = inst_config
+        self.visual_config = self.instance_config.get("visual", {})
+        self.physics_config = self.instance_config.get("physics", {})
+        self.default_pos = default_pos
+        self.default_ori = default_ori
+        self.scale = scale
+        self.visible = self.visual_config.get("visible", True)
+        self._restore_collision_tree()
+        self._rigid_prim_view.enable_gravities()
+        if self._geometry_prim_view._collision_apis[0] is not None:
+            self._geometry_prim_view.enable_collision()
+        self._rigid_prim_view.set_visibilities([self.visible])
+        self._geometry_prim_view.set_visibilities([self.visible])
+        if self.visible:
+            self.show_prim(self._prim_path)
+        else:
+            self.hide_prim(self._prim_path)
+        self._sync_usd_local_pose(self.default_pos, self.default_ori)
+        self.apply_saved_pose()
+
     def destroy(self):
+        self._disable_collision_tree()
         self._rigid_prim_view.disable_gravities()
         self._geometry_prim_view.disable_collision()
         self._rigid_prim_view.set_visibilities([False])
         self._geometry_prim_view.set_visibilities([False])
         self.hide_prim(self._prim_path)
+        offscreen_pos = getattr(self, "_offscreen_pos", None)
+        if offscreen_pos is None:
+            offscreen_pos = self._allocate_offscreen_pos()
+            self._offscreen_pos = offscreen_pos
+        self._sync_usd_local_pose(offscreen_pos, self.default_ori)
+        self.set_local_pose(translation=offscreen_pos, orientation=self.default_ori)
+        self._apply_default_velocities()

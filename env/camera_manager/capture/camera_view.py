@@ -195,6 +195,8 @@ class CameraView(XFormPrim):
         self._output_annotators = ["rgb", "depth"] if output_annotators is None else list(output_annotators)
         self._annotators = dict()
         self.camera_resolution = camera_resolution
+        self._render_product = None
+        self._render_product_path = None
         self._tiled_render_product = None
         self._setup_tiled_sensor()
 
@@ -206,17 +208,20 @@ class CameraView(XFormPrim):
         """Clean up the sensor by detaching annotators and destroying render products, and removing related prims."""
         render_product = getattr(self, "_render_product", None) or getattr(self, "_tiled_render_product", None)
         if render_product is not None:
-            for annotator in getattr(self, "_annotators", {}).values():
-                try:
-                    annotator.detach([render_product.path])
-                except Exception:
-                    pass
+            rp_path = getattr(self, "_render_product_path", None) or getattr(render_product, "path", None)
+            if rp_path is not None:
+                for annotator in list(getattr(self, "_annotators", {}).values()):
+                    try:
+                        annotator.detach([rp_path])
+                    except Exception:
+                        pass
             try:
                 render_product.destroy()
             except Exception:
                 pass
         self._annotators.clear()
         self._render_product = None
+        self._render_product_path = None
         self._tiled_render_product = None
 
     def _get_tiled_resolution(self, num_cameras, resolution) -> Tuple[int, int]:
@@ -357,21 +362,36 @@ class CameraView(XFormPrim):
                             device=tiled_data.device,
                         )
 
-            # use a warp kernel to convert the linear sensor data to a batch of images
-            num_tiles_x = self.tiled_resolution[0] // width
-            wp.launch(
-                kernel=reshape_tiled_image,
-                dim=(num_cameras, height, width),
-                inputs=[
-                    tiled_data.flatten(),
-                    out,
-                    height,
-                    width,
-                    channels,
-                    output_channels,
-                    num_tiles_x,
-                    0,  # offset is always 0 since we sliced the data
-                ],
-                device=tiled_data.device,
-            )
+            # Guard against empty annotator buffers during heavy multi-process startup:
+            # launching reshape_tiled_image over a 0-length buffer causes out-of-bounds
+            # CUDA reads / hangs.
+            if tiled_data.size == 0:
+                out.zero_()
+                info = dict(info) if isinstance(info, dict) else {}
+                info["_empty"] = True
+                return out, info
+
+            # For a single un-tiled camera with matching channels, copy directly
+            # instead of launching a Warp JIT kernel (avoids multi-process Warp
+            # compilation/cache lock contention at 32+ concurrent processes).
+            if num_cameras == 1 and channels == output_channels and tiled_data.size == out.size:
+                wp.copy(out, tiled_data.reshape(out.shape))
+            else:
+                # use a warp kernel to convert the linear sensor data to a batch of images
+                num_tiles_x = self.tiled_resolution[0] // width
+                wp.launch(
+                    kernel=reshape_tiled_image,
+                    dim=(num_cameras, height, width),
+                    inputs=[
+                        tiled_data.flatten(),
+                        out,
+                        height,
+                        width,
+                        channels,
+                        output_channels,
+                        num_tiles_x,
+                        0,  # offset is always 0 since we sliced the data
+                    ],
+                    device=tiled_data.device,
+                )
         return out, info
