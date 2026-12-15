@@ -67,10 +67,16 @@ class SeedManager:
         """Return a list of seeds for the next `reset()` call.
 
         Returns None when enough episodes have been successfully collected.
+        With ``ROBODOJO_LOOP_SEEDS=1`` the queue wraps around instead of
+        returning None, so the same (e.g. 30) random layouts are cycled until
+        the eval client's ``eval_num`` target is met.
         """
 
         if self.idx >= self.ed_idx:
-            return None
+            if os.environ.get("ROBODOJO_LOOP_SEEDS") == "1":
+                self.idx = 0
+            else:
+                return None
         if max_count is not None:
             batch_size = min(self.num_envs, max(0, int(max_count)))
             if batch_size == 0:

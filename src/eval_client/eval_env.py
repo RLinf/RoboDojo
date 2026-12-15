@@ -18,6 +18,7 @@ from src.eval_client.path_utils import (
     safe_path_component,
     validate_resume_save_dir,
 )
+from src.eval_client.traj_recorder import TrajRecorder
 from src.eval_client.video_workspace import encoder_workspace
 from src.vlm_rubric.result_store import (
     ResultStoreError,
@@ -74,6 +75,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.additional_info = self.eval_cfg.get("additional_info", "")
             self.eval_seed = self.eval_cfg.get("seed", 0)
             self.physx_monitor_enabled = bool(self.eval_cfg.get("physx_monitor_enabled", False))
+            self.traj_recorder = TrajRecorder(active=os.environ.get("ROBODOJO_SAVE_TRAJ") == "1")
             if self.physx_monitor_enabled:
                 from src.eval_client.physx_warning_monitor import (
                     PhysXBrokenError,
@@ -202,6 +204,15 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 abandoned_layout_ids=abandoned_layout_ids,
                 unstable_layout_ids=unstable_layout_ids,
             )
+            # Data-collection mode: restrict the eval queue to an explicit
+            # layout whitelist (comma-separated layout ids).
+            layout_ids_env = os.environ.get("ROBODOJO_LAYOUT_IDS", "")
+            if layout_ids_env:
+                whitelist = [int(x) for x in layout_ids_env.split(",") if x.strip()]
+                self.seed_manager.seed_list = whitelist
+                self.seed_manager.ed_idx = len(whitelist)
+                self.seed_manager.idx = 0
+                print(f"[EvalEnv] layout whitelist: {whitelist}", flush=True)
 
             self.deploy_cfg = config.deploy_cfg
             self.port = self.deploy_cfg.get("port", None)
@@ -234,6 +245,33 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.obs_manager.initialize(self)
 
         def reset(self, seed=None, options=None):
+            self.traj_recorder.reset_all()
+            if os.environ.get("ROBODOJO_RANDOM") == "1":
+                import random as _random
+
+                rng = _random.Random()
+                template = self.seed_manager.get_seed_scene_info(
+                    rng.randrange(len(self.seed_manager.seed_info))
+                )
+                fresh = [rng.randrange(0, 1_000_000_000) for _ in range(self.num_envs)]
+                self.env_seeds = fresh
+                self.success = [True] * self.num_envs
+                self.end_flag = [False] * self.num_envs
+                self.take_action_cnt = [0] * self.num_envs
+                self._abort_video_writers()
+                self.episode_nums = self.num_envs
+                self.unstable_envs = set()
+                self.current_env_seed_map = {i: s for i, s in enumerate(fresh)}
+                for idx in range(self.num_envs):
+                    self.scene_manager.layout_manager.set_saved_layout(idx, template)
+                super().reset(seed=self.env_seeds, options=options)
+                self.obs_manager.reset()
+                self.setup_scene()
+                self.robot_manager.set_origin_endpose()
+                self.robot_manager.set_robot_init_state()
+                self.reward_manager.init_state()
+                self.model_client.call(func_name="reset")
+                return
             if seed is None:
                 seed = self.env_seeds
                 if seed is None:
@@ -316,7 +354,11 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 raise UnStableError("All scene Unstable Error!")
             for _ in range(10):
                 self.render()
-            for idx in range(200):
+            # Keep the official 200-step settling period by default.  A short
+            # override is useful for bounded installation/smoke checks where
+            # scene construction, not task quality, is the target.
+            setup_steps = int(os.environ.get("ROBODOJO_SETUP_STEPS", "200"))
+            for idx in range(setup_steps):
                 self.sim_step()
                 if idx % 5 == 0:
                     self.obs_manager.render_for_capture()
@@ -344,6 +386,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     self._stream_vision(env_idx, data[env_idx])
                 env_data = deepcopy(data[env_idx])
                 env_data["env_idx"] = env_idx
+                if env_idx in getattr(self, "current_env_seed_map", {}):
+                    self.traj_recorder.record_obs(env_idx, env_data)
                 data_list.append(env_data)
             return data_list
 
@@ -440,6 +484,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     continue
 
                 self.take_action_cnt[env_idx] += 1
+                self.traj_recorder.record_action(env_idx, action)
                 print(
                     f"env{env_idx} step: \033[92m{self.take_action_cnt[env_idx]} / {self.step_lim}\033[0m",
                     end="\r",
@@ -1011,6 +1056,8 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             self.unstable_seeds.update(self.get_seeds_for_envs(batch_unstable))
             for message in announcements:
                 print(message)
+            for env_idx, index, _tag in videos:
+                self.traj_recorder.write(env_idx, self.save_dir, index)
 
         def _refresh_manifest(self):
             try:

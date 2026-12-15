@@ -347,8 +347,9 @@ def main():
     if os.environ.get("EVAL_NUM"):
         _env_eval_num = os.environ.get("EVAL_NUM")
         if str(_env_eval_num).lower() != "native":
-            eval_num = min(int(_env_eval_num), int(eval_num))
+            eval_num = int(_env_eval_num)
     eval_cfg["eval_num"] = eval_num
+    random_mode = os.environ.get("ROBODOJO_RANDOM") == "1"
 
     OmegaConf.update(
         env_cfg,
@@ -362,7 +363,11 @@ def main():
     resume_state = _load_resume_manifest(eval_cfg, run_id)
     env = create_eval_env(env_cfg, simulation_app, resume_state=resume_state)
     eval_time = env.success_nums + env.fail_nums
-    if eval_time >= eval_num:
+    if random_mode:
+        # random layouts: the eval env samples a fresh random scene per reset;
+        # the seed list here is just a placeholder to drive eval_num episodes
+        env.env_seeds = [0] * env.num_envs
+    elif eval_time >= eval_num:
         # Already complete on resume - nothing left to do.
         env.env_seeds = None
     else:
@@ -484,10 +489,13 @@ def main():
         if eval_time >= eval_num:
             break
 
-        env.env_seeds = env.seed_manager.get_seeds(max_count=eval_num - eval_time)
-        if env.env_seeds is None:
-            print("No more seeds to run, exiting.")
-            break
+        if random_mode:
+            env.env_seeds = [0] * env.num_envs
+        else:
+            env.env_seeds = env.seed_manager.get_seeds(max_count=eval_num - eval_time)
+            if env.env_seeds is None:
+                print("No more seeds to run, exiting.")
+                break
 
         env.close()
 

@@ -4,6 +4,12 @@ set -euo pipefail
 # Ensure project root is on PYTHONPATH so first-party imports like `env`, `task`, and `utils` work.
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="${PROJECT_ROOT}:${PROJECT_ROOT}/XPolicyLab:${PYTHONPATH:-}"
+# Prefer the runtime miniforge python (locked PyYAML wheel) for yaml parsing.
+YAML_PYTHON="python3"
+if [[ -n "${ROBODOJO_CONDA_ROOT:-}" && -x "${ROBODOJO_CONDA_ROOT}/bin/python" ]] && \
+   "${ROBODOJO_CONDA_ROOT}/bin/python" -c "import yaml" >/dev/null 2>&1; then
+  YAML_PYTHON="${ROBODOJO_CONDA_ROOT}/bin/python"
+fi
 echo "[INFO] PYTHONPATH=${PYTHONPATH}"
 
 # Usage:
@@ -76,7 +82,7 @@ if [[ ! -f "$cfg_file" ]]; then
 fi
 
 # Resolve sim config file from cfg_file: env_cfg/<name>.yml -> config.sim
-sim_cfg_name="$(python3 -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1]))['config']['sim'])" "$cfg_file")"
+sim_cfg_name="$(${YAML_PYTHON} -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1]))['config']['sim'])" "$cfg_file")"
 sim_cfg_file="./env_cfg/sim/${sim_cfg_name}.yml"
 if [[ ! -f "$sim_cfg_file" ]]; then
   echo "[ERROR] Sim config file not found: $sim_cfg_file" >&2
@@ -86,7 +92,7 @@ fi
 if [[ -z "${protocol}" ]]; then
   policy_deploy_file="./XPolicyLab/policy/${policy_name}/deploy.yml"
   if [[ -f "$policy_deploy_file" ]]; then
-    protocol="$(python3 -c "import sys,yaml;print((yaml.safe_load(open(sys.argv[1])) or {}).get('protocol','ws'))" "$policy_deploy_file")"
+    protocol="$(${YAML_PYTHON} -c "import sys,yaml;print((yaml.safe_load(open(sys.argv[1])) or {}).get('protocol','ws'))" "$policy_deploy_file")"
   else
     protocol="ws"
   fi
@@ -113,8 +119,8 @@ if [[ -n "${eval_batch}" ]]; then
 fi
 
 # Read render_interval / env.num_envs from yaml (fallback if missing)
-render_interval="$(python3 -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get('render_interval',1))" "$sim_cfg_file")"
-num_envs="$(python3 -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get('scene',{}).get('num_envs',1))" "$sim_cfg_file")"
+render_interval="$(${YAML_PYTHON} -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get('render_interval',1))" "$sim_cfg_file")"
+num_envs="$(${YAML_PYTHON} -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get('scene',{}).get('num_envs',1))" "$sim_cfg_file")"
 
 echo "[INFO] render_interval = ${render_interval}"
 echo "[INFO] num_envs        = ${num_envs}"
