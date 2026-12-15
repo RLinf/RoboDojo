@@ -81,14 +81,14 @@ def _build_slim_physx_caps(num_envs: int) -> dict[str, int]:
         return dict(_SINGLE_ENV_PHYSX_CAPS)
     scale = max(1, (int(num_envs) + 7) // 8)
     return {
-        "gpu_max_rigid_contact_count": 1048576 * scale,
-        "gpu_max_rigid_patch_count": 40960 * scale,
-        "gpu_found_lost_pairs_capacity": 262144 * scale,
-        "gpu_found_lost_aggregate_pairs_capacity": 1048576 * scale,
-        "gpu_total_aggregate_pairs_capacity": 262144 * scale,
-        "gpu_collision_stack_size": 33554432 * scale,
-        "gpu_heap_capacity": 33554432 * scale,
-        "gpu_temp_buffer_capacity": 8388608 * scale,
+        "gpu_max_rigid_contact_count": 4194304 * scale,
+        "gpu_max_rigid_patch_count": 524288 * scale,
+        "gpu_found_lost_pairs_capacity": 4194304 * scale,
+        "gpu_found_lost_aggregate_pairs_capacity": 4194304 * scale,
+        "gpu_total_aggregate_pairs_capacity": 1048576 * scale,
+        "gpu_collision_stack_size": 67108864 * scale,
+        "gpu_heap_capacity": 67108864 * scale,
+        "gpu_temp_buffer_capacity": 16777216 * scale,
         "gpu_max_soft_body_contacts": 1024,
         "gpu_max_particle_contacts": 1024,
     }
@@ -266,6 +266,9 @@ def _build_env_cfg(args: Any) -> Any:
     collect_cfg["num_envs"] = args.num_envs
     collect_cfg["device_id"] = args.cuda_device
     collect_cfg["save_dir"] = args.save_dir
+    layout_set = getattr(args, "layout_set", None)
+    if layout_set is not None:
+        collect_cfg["seed"] = int(layout_set)
     camera_cfg = load_yaml(
         os.path.join(ENV_CONFIG_PATH, "camera", collect_cfg["config"]["camera"] + ".yml")
     )
@@ -407,6 +410,7 @@ class NativeEnv:
         self._closed = False
         self.env = None
         self.app = None
+        self._macro_controller = None
         self.task_config = task_config
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
@@ -475,6 +479,7 @@ class NativeEnv:
         args.lazy_planner = bool(task_config.get("lazy_planner", False))
         args.slim_physx = bool(task_config.get("slim_physx", True))
         args.use_fabric = bool(task_config.get("use_fabric", False))
+        args.layout_set = task_config.get("layout_set", None)
         self.app = AppLauncher(args).app
         try:
             # The source tree imports Isaac modules, so import it only after launch.
@@ -585,6 +590,9 @@ class NativeEnv:
         self._terminated_batch = [False] * self.num_envs
         self._truncated_batch = [False] * self.num_envs
         self._last_obs_batch = [None] * self.num_envs
+        controller = getattr(self, "_macro_controller", None)
+        if controller is not None:
+            controller.sync_from_sim()
 
     def _episode_step_limit(self) -> int:
         max_steps = self.task_config.get("max_episode_steps")
@@ -659,6 +667,93 @@ class NativeEnv:
         """Reset all slots in this cohort and return initial observations in one call."""
         self.reset_batch(seeds=seeds)
         return self.get_obs_batch()
+
+    def _get_macro_controller(self):
+        controller = getattr(self, "_macro_controller", None)
+        if controller is None:
+            from robodojo_runtime.macro_controller import BatchMotionController
+
+            controller = BatchMotionController(
+                self.env,
+                self.num_envs,
+                max_episode_steps=self.task_config.get("max_episode_steps"),
+                use_batched_ik=bool(self.task_config.get("use_batched_ik", True)),
+            )
+            self._macro_controller = controller
+        return controller
+
+    def reset_macro_batch(self, seeds: list[int] | None = None) -> list[dict]:
+        """Reset all slots in this cohort and return initial PEAR macro observations."""
+        t0 = time.perf_counter()
+        self.reset_batch(seeds=seeds)
+        reset_s = time.perf_counter() - t0
+        controller = self._get_macro_controller()
+        t_ik_warm = time.perf_counter()
+        controller.prewarm_ik()
+        ik_warm_s = time.perf_counter() - t_ik_warm
+        t_r = time.perf_counter()
+        obs_list = self.get_obs_batch()
+        render_s = time.perf_counter() - t_r
+        states = controller.states()
+        bad_slots = [i for i, state in enumerate(states) if state is None]
+        if bad_slots:
+            _raise_unstable_error(f"Non-finite robot state after macro reset in slots: {bad_slots}")
+        timing = {"reset_s": reset_s, "ik_warm_s": ik_warm_s, "render_s": render_s}
+        results: list[dict] = []
+        for i in range(self.num_envs):
+            obs = obs_list[i]
+            images = [
+                obs[key]
+                for key in ("full_image", "left_wrist_image", "right_wrist_image")
+                if obs.get(key) is not None
+            ]
+            results.append(
+                {
+                    "state": states[i],
+                    "images": images,
+                    "instruction": obs["instruction"],
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                    "env_end_reason": None,
+                    "timing": timing,
+                }
+            )
+        return results
+
+    def step_macro_batch(self, actions: list[dict[str, dict[str, float]] | None]) -> list[dict]:
+        """Execute one PEAR macro action per active slot with a single end-of-turn render."""
+        if len(actions) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} macro actions, got {len(actions)}")
+        controller = self._get_macro_controller()
+        slot_results = controller.move_batch(actions, self._terminated_batch, self._truncated_batch)
+        # Invalidate cached observations only for slots that actually stepped.
+        for i, res in enumerate(slot_results):
+            if res["native_steps"] > 0:
+                self._last_obs_batch[i] = None
+        any_live = any(not r["done"] and actions[i] is not None for i, r in enumerate(slot_results))
+        t_r = time.perf_counter()
+        obs_list = self.get_obs_batch() if any_live else None
+        render_s = time.perf_counter() - t_r
+        states = controller.states()
+        timing = {**controller.last_timing, "render_s": render_s}
+        for i, res in enumerate(slot_results):
+            res["state"] = states[i]
+            res["timing"] = timing
+            if obs_list is not None and not res["done"] and actions[i] is not None:
+                obs = obs_list[i]
+                res["images"] = [
+                    obs[key]
+                    for key in ("full_image", "left_wrist_image", "right_wrist_image")
+                    if obs.get(key) is not None
+                ]
+                res["instruction"] = obs["instruction"]
+            else:
+                res["images"] = None
+                res["instruction"] = None
+        return slot_results
 
     def step_batch(self, actions: np.ndarray) -> tuple:
         """Execute a (M, H, A) chunk across all active slots in this cohort."""
@@ -793,10 +888,15 @@ class NativeEnv:
         self._closed = True
         try:
             try:
-                self._close_capture_manager()
+                controller = getattr(self, "_macro_controller", None)
+                if controller is not None:
+                    controller.close()
             finally:
-                if self.app is not None:
-                    self._stop_replicator()
+                try:
+                    self._close_capture_manager()
+                finally:
+                    if self.app is not None:
+                        self._stop_replicator()
         finally:
             if self.app is not None:
                 self.app.close()
@@ -1068,6 +1168,19 @@ class CohortEnv:
         self.env_seeds = seeds
         return list(obs)
 
+    def reset_macro(self, env_seeds: list[int] | None = None) -> list[dict]:
+        """Reset every slot in this cohort and return initial PEAR macro observations."""
+        seeds = self._resolve_seeds(env_seeds)
+        obs = self._call("reset_macro_batch", seeds)
+        self.env_seeds = seeds
+        return list(obs)
+
+    def step_macro(self, actions: list[dict[str, dict[str, float]] | None]) -> list[dict]:
+        """Execute one PEAR macro action per active slot in this cohort."""
+        if len(actions) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} macro actions, got {len(actions)}")
+        return list(self._call("step_macro_batch", actions))
+
     def get_obs(self) -> list[dict]:
         """Return observations for every slot in this cohort."""
         return list(self._call("get_obs_batch"))
@@ -1102,9 +1215,9 @@ class VectorEnv:
     """RLinf bridge with isolated slots and globally indexed reset seeds.
 
     task_config accepts task_name, env_cfg_type, source_root, save_dir,
-    cuda_device, headless, random, max_episode_steps, action_dims,
-    cohort_size, use_fabric, slim_physx, lazy_planner, include_depth,
-    include_camera_calibration, and include_vision_dict.
+    cuda_device, headless, random, layout_set, max_episode_steps, action_dims,
+    cohort_size, use_fabric, slim_physx, lazy_planner, use_batched_ik,
+    include_depth, include_camera_calibration, and include_vision_dict.
     Vector actions and state use left arm, right arm, left gripper, right
     gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
     Dictionary chunks have those four joint keys, each shaped (N, H, width).
