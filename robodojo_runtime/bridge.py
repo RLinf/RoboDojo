@@ -410,6 +410,7 @@ class NativeEnv:
         self._closed = False
         self.env = None
         self.app = None
+        self._macro_controller = None
         self.task_config = task_config
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
@@ -435,7 +436,6 @@ class NativeEnv:
         self._terminated_batch = [False] * self.num_envs
         self._truncated_batch = [False] * self.num_envs
         self._last_obs_batch: list[dict | None] = [None] * self.num_envs
-        self._macro_controller = None
         from isaaclab.app import AppLauncher
 
         parser = argparse.ArgumentParser()
@@ -590,6 +590,9 @@ class NativeEnv:
         self._terminated_batch = [False] * self.num_envs
         self._truncated_batch = [False] * self.num_envs
         self._last_obs_batch = [None] * self.num_envs
+        controller = getattr(self, "_macro_controller", None)
+        if controller is not None:
+            controller.sync_from_sim()
 
     def _episode_step_limit(self) -> int:
         max_steps = self.task_config.get("max_episode_steps")
@@ -666,16 +669,18 @@ class NativeEnv:
         return self.get_obs_batch()
 
     def _get_macro_controller(self):
-        if self._macro_controller is None:
+        controller = getattr(self, "_macro_controller", None)
+        if controller is None:
             from robodojo_runtime.macro_controller import BatchMotionController
 
-            self._macro_controller = BatchMotionController(
+            controller = BatchMotionController(
                 self.env,
                 self.num_envs,
                 max_episode_steps=self.task_config.get("max_episode_steps"),
                 use_batched_ik=bool(self.task_config.get("use_batched_ik", True)),
             )
-        return self._macro_controller
+            self._macro_controller = controller
+        return controller
 
     def reset_macro_batch(self, seeds: list[int] | None = None) -> list[dict]:
         """Reset all slots in this cohort and return initial PEAR macro observations."""
@@ -683,7 +688,6 @@ class NativeEnv:
         self.reset_batch(seeds=seeds)
         reset_s = time.perf_counter() - t0
         controller = self._get_macro_controller()
-        controller.sync_from_sim()
         t_ik_warm = time.perf_counter()
         controller.prewarm_ik()
         ik_warm_s = time.perf_counter() - t_ik_warm
@@ -691,6 +695,9 @@ class NativeEnv:
         obs_list = self.get_obs_batch()
         render_s = time.perf_counter() - t_r
         states = controller.states()
+        bad_slots = [i for i, state in enumerate(states) if state is None]
+        if bad_slots:
+            _raise_unstable_error(f"Non-finite robot state after macro reset in slots: {bad_slots}")
         timing = {"reset_s": reset_s, "ik_warm_s": ik_warm_s, "render_s": render_s}
         results: list[dict] = []
         for i in range(self.num_envs):
@@ -718,11 +725,13 @@ class NativeEnv:
 
     def step_macro_batch(self, actions: list[dict[str, dict[str, float]] | None]) -> list[dict]:
         """Execute one PEAR macro action per active slot with a single end-of-turn render."""
+        if len(actions) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} macro actions, got {len(actions)}")
         controller = self._get_macro_controller()
         slot_results = controller.move_batch(actions, self._terminated_batch, self._truncated_batch)
-        # Invalidate cached observations for slots that stepped.
-        for i, act in enumerate(actions):
-            if act is not None:
+        # Invalidate cached observations only for slots that actually stepped.
+        for i, res in enumerate(slot_results):
+            if res["native_steps"] > 0:
                 self._last_obs_batch[i] = None
         any_live = any(not r["done"] and actions[i] is not None for i, r in enumerate(slot_results))
         t_r = time.perf_counter()
@@ -743,6 +752,7 @@ class NativeEnv:
                 res["instruction"] = obs["instruction"]
             else:
                 res["images"] = None
+                res["instruction"] = None
         return slot_results
 
     def step_batch(self, actions: np.ndarray) -> tuple:
@@ -878,10 +888,15 @@ class NativeEnv:
         self._closed = True
         try:
             try:
-                self._close_capture_manager()
+                controller = getattr(self, "_macro_controller", None)
+                if controller is not None:
+                    controller.close()
             finally:
-                if self.app is not None:
-                    self._stop_replicator()
+                try:
+                    self._close_capture_manager()
+                finally:
+                    if self.app is not None:
+                        self._stop_replicator()
         finally:
             if self.app is not None:
                 self.app.close()
@@ -1200,9 +1215,9 @@ class VectorEnv:
     """RLinf bridge with isolated slots and globally indexed reset seeds.
 
     task_config accepts task_name, env_cfg_type, source_root, save_dir,
-    cuda_device, headless, random, max_episode_steps, action_dims,
-    cohort_size, use_fabric, slim_physx, lazy_planner, include_depth,
-    include_camera_calibration, and include_vision_dict.
+    cuda_device, headless, random, layout_set, max_episode_steps, action_dims,
+    cohort_size, use_fabric, slim_physx, lazy_planner, use_batched_ik,
+    include_depth, include_camera_calibration, and include_vision_dict.
     Vector actions and state use left arm, right arm, left gripper, right
     gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
     Dictionary chunks have those four joint keys, each shaped (N, H, width).

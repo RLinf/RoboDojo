@@ -23,8 +23,13 @@ class MetaControl:  # Single control signal for one env step
             }
 
         def process_gripper_val(robot_manager, robot, position, gripper_eps=0.2, env_idx=None):
-            if prefetched_gripper is not None and id(robot) in prefetched_gripper:
-                real_gripper_val = prefetched_gripper[id(robot)][env_idx]
+            prefetched = (
+                prefetched_gripper[id(robot)].get(env_idx)
+                if prefetched_gripper is not None and id(robot) in prefetched_gripper
+                else None
+            )
+            if prefetched is not None:
+                real_gripper_val = prefetched
             else:
                 real_gripper_val = robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
             real_gripper_val = real_gripper_val[0]

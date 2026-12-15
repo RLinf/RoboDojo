@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import sys
 from types import SimpleNamespace
 
@@ -480,3 +481,353 @@ def test_batch_motion_controller_scales_gripper_to_meters_and_isolates_nan(monke
     assert truncated[1] is True
     states = ctrl.states()
     assert states[0] is not None and states[1] is None
+
+
+def _make_fake_macro_env(n: int, *, step_lim: int = 50):
+    class FakeRobot:
+        def __init__(self, name, arm_name, grip_name):
+            self.robot_name = name
+            self.arm_name = arm_name
+            self.gripper_name = grip_name
+            self.type = "target"
+            self.robot_type = "arm"
+            self.ee_type = "gripper"
+            self.gripper_scale = (0.0, 0.044)
+            self.gripper_move = {"sign": 1, "mimic": [1, 1, 0]}
+            self.entity_origin_pose = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+
+    left = FakeRobot("x5", "left_arm", "left_ee")
+    right = FakeRobot("x5", "right_arm", "right_ee")
+    link_poses = {
+        id(left): [[0.2, 0.1, 0.85, 1.0, 0.0, 0.0, 0.0] for _ in range(n)],
+        id(right): [[-0.2, 0.1, 0.85, 1.0, 0.0, 0.0, 0.0] for _ in range(n)],
+    }
+    joints = {
+        id(left): [np.zeros(6, dtype=np.float32) for _ in range(n)],
+        id(right): [np.zeros(6, dtype=np.float32) for _ in range(n)],
+    }
+    fingers = {
+        id(left): [[0.044, 0.044] for _ in range(n)],
+        id(right): [[0.044, 0.044] for _ in range(n)],
+    }
+
+    class FakeControlManager:
+        def __init__(self):
+            self._queued = set()
+
+        def push(self, active, seqs):
+            assert len(active) == len(seqs)
+            self._queued.update(active)
+
+        def get_empty(self, active):
+            return [i for i in active if i not in self._queued]
+
+    ctrl_mgr = FakeControlManager()
+    robot_mgr = SimpleNamespace(
+        robot_list=[left, right],
+        ik_solver={},
+        control_manager=ctrl_mgr,
+        process_name=lambda name: f"{name}_joint_state",
+        get_joint=lambda robot, ids: {i: joints[id(robot)][i] for i in ids},
+        get_real_endpose=lambda robot, ids: {i: link_poses[id(robot)][i] for i in ids},
+        get_end_effector_real_val=lambda robot, ids: {i: fingers[id(robot)][i] for i in ids},
+    )
+
+    events = []
+
+    @contextmanager
+    def reward_action_context(active):
+        events.append(("ctx_enter", list(active)))
+        try:
+            yield
+        finally:
+            events.append(("ctx_exit", list(active)))
+
+    def fake_step(active):
+        events.append(("step", list(active)))
+        for i in active:
+            ctrl_mgr._queued.discard(i)
+
+    env = SimpleNamespace(
+        num_envs=n,
+        step_lim=step_lim,
+        end_flag=[False] * n,
+        success=[True] * n,
+        unstable_envs=[],
+        take_action_cnt=[0] * n,
+        robot_manager=robot_mgr,
+        reward_manager=None,
+        reward_action_context=reward_action_context,
+        render=lambda: None,
+        step=fake_step,
+        obs_manager=SimpleNamespace(
+            get_obs=lambda env_idx_list: [
+                {
+                    "state": {
+                        k: np.zeros(w, dtype=np.float32)
+                        for k, w in zip(bridge.JOINT_KEYS, (6, 6, 1, 1))
+                    },
+                    "vision": {
+                        "cam_head": {"color": np.zeros((4, 4, 3), dtype=np.uint8)},
+                    },
+                }
+                for _ in env_idx_list
+            ],
+            desc_manager=SimpleNamespace(get_one_description=lambda: ["task"] * n),
+        ),
+    )
+    return env, left, right, link_poses, joints, fingers, events
+
+
+def test_macro_controller_uses_reward_action_context_and_per_env_get_reward(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=lambda env, ctrl, idx, **kw: [ctrl]),
+    )
+    env, _, _, _, _, _, events = _make_fake_macro_env(n=3, step_lim=2)
+    env.take_action_cnt = [1, 0, 0]  # Slot 0 reaches timeout on step 1; slot 1 stays active.
+    get_reward_calls = []
+
+    class UpstreamStyleRewardManager:
+        def __init__(self):
+            self.final_check_list = [[["at_goal"]], [["at_goal"]], [["at_goal"]]]
+
+        def step(self, active):
+            events.append(("reward_step", list(active)))
+
+        def get_reward(self, final_check=True, env_idx_list=None):
+            ids = list(range(3)) if env_idx_list is None else list(env_idx_list)
+            get_reward_calls.append((final_check, list(ids)))
+            if final_check:
+                for i in ids:
+                    if self.final_check_list[i]:
+                        self.final_check_list[i].pop(0)
+            return [
+                1.0 if (i in ids and env.success[i] and not self.final_check_list[i]) else 0.0
+                for i in range(3)
+            ]
+
+    env.reward_manager = UpstreamStyleRewardManager()
+    ctrl = BatchMotionController(env, num_envs=3)
+    ctrl._solve_ik_batch = lambda robot, ids, poses, curr_list: {
+        i: curr for i, curr in zip(ids, curr_list)
+    }
+
+    zero_arm = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+    noop = {
+        "left_arm": dict(zero_arm),
+        "right_arm": dict(zero_arm),
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+    terminated = [False, False, True]
+    truncated = [False, False, False]
+    results = ctrl.move_batch([noop, noop, noop], terminated, truncated)
+
+    # reward_action_context wraps both env.step and reward_manager.step for active slots only.
+    assert events == [
+        ("ctx_enter", [0, 1]),
+        ("step", [0, 1]),
+        ("reward_step", [0, 1]),
+        ("ctx_exit", [0, 1]),
+    ]
+    # Upstream get_reward receives env_idx_list=[0, 1] for final_check=False,
+    # and env_idx_list=[0] only for final_check=True (slot 1 and done slot 2 untouched).
+    assert get_reward_calls == [(False, [0, 1]), (True, [0])]
+    assert results[0]["done"] is True and results[0]["success"] is True
+    assert results[0]["env_end_reason"] == "success"
+    assert env.reward_manager.final_check_list == [[], [["at_goal"]], [["at_goal"]]]
+    assert results[1]["done"] is False and results[1]["outcome"] == "reached"
+    assert results[2]["outcome"] == "already_done"
+
+
+def test_macro_controller_isolates_entry_nonfinite_and_validates_actions(monkeypatch):
+    seen_expand_ids = []
+
+    def _capture_expand(env, ctrl, idx, **kw):
+        seen_expand_ids.append(idx)
+        return [ctrl]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=_capture_expand),
+    )
+    env, left, _, link_poses, joints, fingers, _ = _make_fake_macro_env(n=3)
+    env.reward_manager = SimpleNamespace(
+        step=lambda active: None,
+        get_reward=lambda final_check=True, env_idx_list=None: [0.0] * 3,
+    )
+    ctrl = BatchMotionController(env, num_envs=3)
+    ctrl._solve_ik_batch = lambda robot, ids, poses, curr_list: {
+        i: curr for i, curr in zip(ids, curr_list)
+    }
+
+    # Slot 1 has a NaN link pose before move_batch starts; slot 2 has NaN fingers.
+    link_poses[id(left)][1] = [float("nan")] * 7
+    fingers[id(left)][2] = [float("nan"), 0.044]
+
+    states = ctrl.states()
+    assert states[0] is not None
+    assert states[1] is None
+    assert states[2] is None
+
+    zero_arm = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+    noop = {
+        "left_arm": dict(zero_arm),
+        "right_arm": dict(zero_arm),
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+    terminated = [False] * 3
+    truncated = [False] * 3
+    results = ctrl.move_batch([noop, noop, noop], terminated, truncated)
+
+    # Healthy slot 0 stepped cleanly; slots 1 and 2 were isolated before PhysX.
+    assert seen_expand_ids == [0]
+    assert results[0]["outcome"] == "reached" and not results[0]["done"]
+    assert results[1]["done"] is True and results[1]["env_end_reason"] == "unstable"
+    assert results[2]["done"] is True and results[2]["env_end_reason"] == "unstable"
+    assert truncated == [False, True, True]
+
+    # Non-finite arm joints on slot 0 are isolated before _expand_control_info.
+    seen_expand_ids.clear()
+    joints[id(left)][0] = np.array([float("nan")] * 6, dtype=np.float32)
+    results2 = ctrl.move_batch([noop, noop, noop], terminated, truncated)
+    assert seen_expand_ids == []
+    assert results2[0]["done"] is True and results2[0]["env_end_reason"] == "unstable"
+
+    # Non-finite gripper width raises ValueError instead of silently closing the gripper.
+    bad_grip = {
+        "left_arm": dict(zero_arm),
+        "right_arm": dict(zero_arm),
+        "left_gripper": {"width": float("nan")},
+        "right_gripper": {"width": 0.0},
+    }
+    joints[id(left)][0] = np.zeros(6, dtype=np.float32)
+    env.end_flag[0] = False
+    env.success[0] = True
+    with pytest.raises(ValueError, match="finite"):
+        ctrl.move_batch([bad_grip, None, None], [False, True, True], [False, False, False])
+
+
+def test_macro_controller_prewarm_lazy_and_nonlazy_and_close(monkeypatch):
+    env, left, _, _, _, _, _ = _make_fake_macro_env(n=4)
+    env.reward_manager = SimpleNamespace(
+        step=lambda active: None,
+        get_reward=lambda final_check=True, env_idx_list=None: [0.0] * 4,
+    )
+
+    prewarm_calls = []
+    destroyed = []
+
+    class FakeIKSolver:
+        def __init__(self, name):
+            self.name = name
+
+        def destroy(self):
+            destroyed.append(self.name)
+
+    existing_ik = FakeIKSolver("existing_bs1")
+    batched_ik = FakeIKSolver("batched_bs4")
+
+    # Case 1: lazy_planner=False (existing planner has _ik_max_batch_size=1 != num_envs=4).
+    planner = SimpleNamespace(
+        _ik_max_batch_size=1,
+        use_cuda_graph=True,
+        ik_solver=existing_ik,
+        _ik_prewarmed_spec=None,
+        prewarm_ik_solver=lambda solver, batch_size=1, return_seeds=32: (
+            prewarm_calls.append((solver.name, batch_size, return_seeds)) or True
+        ),
+    )
+    env.robot_manager.ik_solver[left.robot_name] = planner
+
+    ctrl = BatchMotionController(env, num_envs=4)
+    ctrl._get_batched_ik_solver = lambda robot, pl: (
+        ctrl._batched_ik_solvers.setdefault(robot.robot_name, batched_ik)
+    )
+    ctrl.prewarm_ik()
+    # Both left and right share robot_name="x5", so batched solver is prewarmed exactly once.
+    assert prewarm_calls == [("batched_bs4", 4, BatchMotionController.IK_SEED_N)]
+    ctrl.close()
+    assert destroyed == ["batched_bs4"]
+    assert ctrl._batched_ik_solvers == {}
+
+    # Case 2: ik_only=True already prewarmed planner.ik_solver at matching (4, 32) -> no duplicate.
+    prewarm_calls.clear()
+    planner._ik_max_batch_size = 4
+    planner._ik_prewarmed_spec = (4, BatchMotionController.IK_SEED_N)
+    ctrl2 = BatchMotionController(env, num_envs=4)
+    ctrl2.prewarm_ik()
+    assert prewarm_calls == []
+
+
+def test_native_env_macro_timing_cache_isolation_and_close_order(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=lambda env, ctrl, idx, **kw: [ctrl]),
+    )
+    env, _, _, _, _, _, _ = _make_fake_macro_env(n=2, step_lim=10)
+    env.reward_manager = SimpleNamespace(
+        step=lambda active: None,
+        get_reward=lambda final_check=True, env_idx_list=None: [0.0] * 2,
+    )
+
+    native = object.__new__(bridge.NativeEnv)
+    native._closed = False
+    native.env = env
+    native.app = None
+    native.task_config = {"use_batched_ik": False}
+    native.num_envs = 2
+    native._terminated_batch = [True, False]
+    native._truncated_batch = [False, False]
+    latched_obs_0 = {"sentinel": "slot0_terminal"}
+    native._last_obs_batch = [latched_obs_0, None]
+    native._macro_controller = None
+
+    ctrl = native._get_macro_controller()
+    ctrl._solve_ik_batch = lambda robot, ids, poses, curr_list: {
+        i: curr for i, curr in zip(ids, curr_list)
+    }
+
+    zero_arm = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+    noop = {
+        "left_arm": dict(zero_arm),
+        "right_arm": dict(zero_arm),
+        "left_gripper": {"width": 0.0},
+        "right_gripper": {"width": 0.0},
+    }
+
+    # Slot 0 is already done; passing a non-None action must NOT wipe its latched obs.
+    res = native.step_macro_batch([noop, noop])
+    assert native._last_obs_batch[0] is latched_obs_0
+    assert res[0]["outcome"] == "already_done"
+    assert res[0]["images"] is None and res[0]["instruction"] is None
+    assert res[1]["outcome"] == "reached"
+    assert res[1]["timing"]["control_steps"] == 1
+
+    # Passing all-None actions resets last_timing to zeros (no stale previous turn timing).
+    res_idle = native.step_macro_batch([None, None])
+    assert res_idle[0]["timing"]["control_steps"] == 0
+    assert res_idle[0]["timing"]["ik_calls"] == 0
+    assert res_idle[0]["timing"]["physx_s"] == 0.0
+
+    # NativeEnv.close() closes _macro_controller before capture/app teardown.
+    close_order = []
+    ctrl.close = lambda: close_order.append("macro")
+    native._close_capture_manager = lambda: close_order.append("capture")
+    native.close(clear_cache=False)
+    assert close_order == ["macro", "capture"]
+
+
+def test_macro_controller_rejects_fewer_than_two_arms():
+    single_arm = SimpleNamespace(robot_name="x5", type="target", robot_type="arm")
+    env = SimpleNamespace(
+        step_lim=50,
+        robot_manager=SimpleNamespace(robot_list=[single_arm]),
+    )
+    with pytest.raises(ValueError, match="requires 2 target arms"):
+        BatchMotionController(env, num_envs=1)

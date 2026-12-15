@@ -1,4 +1,5 @@
 from copy import deepcopy
+import logging
 import os
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from env.global_configs import BATCH_NUM
 from utils.transformer import calculate_target_pose
 
 _curobo_runtime.cuda_graph_reset = True
+logger = logging.getLogger(__name__)
 
 
 class CuroboPlanner:
@@ -78,6 +80,7 @@ class CuroboPlanner:
         self.use_graph_planner = False
         self._batch_max_size = int(BATCH_NUM)
         self._ik_max_batch_size = max(1, int(ik_max_batch_size))
+        self._ik_prewarmed_spec: tuple[int, int] | None = None
 
         if ik_only:
             self.motion_planner = None
@@ -166,6 +169,18 @@ class CuroboPlanner:
         scene_model["cuboid"] = cuboid_dict
         self.scene_model = scene_model
 
+        if self.motion_planner is None:
+            if getattr(self, "ik_solver", None) is not None:
+                try:
+                    self.ik_solver.destroy()
+                except Exception:
+                    pass
+            self.ik_solver = InverseKinematics(self._build_ik_cfg(self._ik_max_batch_size))
+            self._ik_prewarmed_spec = None
+            if self.use_cuda_graph:
+                self._prewarm_ik_solver()
+            return
+
         self.motion_planner = MotionPlanner(self._build_motion_planner_cfg(1))
         self.motion_planner.warmup(enable_graph=self.use_graph_planner, num_warmup_iterations=5)
         self.motion_planner_batch = BatchMotionPlanner(self._build_motion_planner_cfg(self._batch_max_size))
@@ -216,6 +231,8 @@ class CuroboPlanner:
         real_robot_pose,
         constraint_pose=None,
     ):
+        if self.motion_planner is None:
+            raise RuntimeError("CuroboPlanner was initialized with ik_only=True; plan_path is unavailable.")
         target_pose = deepcopy(target_ee_pose)
         target_pose = calculate_target_pose(real_robot_pose, self.robot_origin_pose, target_pose)
         # transformation from world to arm's base
@@ -266,6 +283,8 @@ class CuroboPlanner:
         start_joint_pos,
         goal_joint_pos,
     ):
+        if self.motion_planner is None:
+            raise RuntimeError("CuroboPlanner was initialized with ik_only=True; plan_joint is unavailable.")
         start_joint_state = self._build_joint_state(start_joint_pos)
         goal_joint_state = self._build_joint_state(goal_joint_pos)
 
@@ -316,6 +335,8 @@ class CuroboPlanner:
                 where n is number of target poses, m is number of waypoints, l is number of joints
             - result['velocity']: numpy array of joint velocities with same shape as position
         """
+        if self.motion_planner_batch is None:
+            raise RuntimeError("CuroboPlanner was initialized with ik_only=True; plan_batch is unavailable.")
         num_poses = len(target_ee_pose_list)
         if num_poses == 0:
             return {"status": np.asarray([], dtype=object)}
@@ -646,40 +667,50 @@ class CuroboPlanner:
         self._batch_pad_goal_position = retract_goal.position
         self._batch_pad_goal_quaternion = retract_goal.quaternion
 
-    def _prewarm_ik_solver(self):
-        """Capture CUDA graphs for both LM seed and LBFGS optimizer stages at init."""
+    @staticmethod
+    def prewarm_ik_solver(ik_solver, batch_size: int = 1, return_seeds: int = 32) -> bool:
+        """Capture CUDA graphs for both LM seed and LBFGS optimizer stages."""
         try:
-            batch_size = self._ik_max_batch_size
-            retract = self.ik_solver.default_joint_state.position.view(1, -1).repeat(batch_size, 1)
+            batch_size = max(1, int(batch_size))
+            return_seeds = max(1, int(return_seeds))
+            retract = ik_solver.default_joint_state.position.view(1, -1).repeat(batch_size, 1)
             ik_js = JointState.from_position(
                 retract,
-                joint_names=list(self.ik_solver.joint_names),
+                joint_names=list(ik_solver.joint_names),
             )
-            ik_kin = self.ik_solver.compute_kinematics(ik_js)
+            ik_kin = ik_solver.compute_kinematics(ik_js)
             ik_goal = GoalToolPose.from_poses(
                 ik_kin.tool_poses.to_dict(),
-                ordered_tool_frames=list(self.ik_solver.tool_frames),
+                ordered_tool_frames=list(ik_solver.tool_frames),
                 num_goalset=1,
             )
             # 1) Warm LM seed solver + metrics_rollout + early-exit path.
-            self.ik_solver.solve_pose(
+            ik_solver.solve_pose(
                 goal_tool_poses=ik_goal,
                 current_state=ik_js,
-                return_seeds=32,
+                return_seeds=return_seeds,
             )
             # 2) Force LBFGS optimizer stage once so first non-early-exit pose never stalls.
-            prev_exit = self.ik_solver.config.exit_early
-            try:
-                self.ik_solver.config.exit_early = False
-                self.ik_solver.solve_pose(
-                    goal_tool_poses=ik_goal,
-                    current_state=ik_js,
-                    return_seeds=32,
-                )
-            finally:
-                self.ik_solver.config.exit_early = prev_exit
-        except Exception:
-            pass
+            if hasattr(ik_solver, "config") and hasattr(ik_solver.config, "exit_early"):
+                prev_exit = ik_solver.config.exit_early
+                try:
+                    ik_solver.config.exit_early = False
+                    ik_solver.solve_pose(
+                        goal_tool_poses=ik_goal,
+                        current_state=ik_js,
+                        return_seeds=return_seeds,
+                    )
+                finally:
+                    ik_solver.config.exit_early = prev_exit
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cuRobo IK prewarm failed (batch_size=%s): %s", batch_size, exc)
+            return False
+
+    def _prewarm_ik_solver(self, return_seeds: int = 32):
+        """Capture CUDA graphs for both LM seed and LBFGS optimizer stages at init."""
+        if self.prewarm_ik_solver(self.ik_solver, self._ik_max_batch_size, return_seeds=return_seeds):
+            self._ik_prewarmed_spec = (self._ik_max_batch_size, int(return_seeds))
 
     def _prewarm_alternate_modes(self):
         """Force first-time CUDA graph capture for solve modes warmup() skips.

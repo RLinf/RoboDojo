@@ -22,13 +22,18 @@ GPU cuRobo IK and ``active_mask`` stepping with zero intermediate renders.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import nullcontext
+from copy import deepcopy
+import inspect
+import logging
 import math
 import time
-from collections.abc import Sequence
-from copy import deepcopy
 from typing import Any, ClassVar
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 class BatchMotionController:
@@ -104,23 +109,100 @@ class BatchMotionController:
             target_robots = [
                 robot for robot in env.robot_manager.robot_list if robot.robot_type == "arm"
             ]
-        self.robots = dict(zip(self.ARMS, target_robots))
+        if len(target_robots) < len(self.ARMS):
+            raise ValueError(
+                f"BatchMotionController requires {len(self.ARMS)} target arms, "
+                f"found {len(target_robots)}"
+            )
+        by_arm_name = {getattr(robot, "arm_name", None): robot for robot in target_robots}
+        if all(f"{arm}_arm" in by_arm_name for arm in self.ARMS):
+            self.robots = {arm: by_arm_name[f"{arm}_arm"] for arm in self.ARMS}
+        else:
+            self.robots = dict(zip(self.ARMS, target_robots))
         self._batched_ik_solvers: dict[str, Any] = {}
-        self._ik_joint_indices_cache: dict[str, list[int]] = {}
+        self._ik_joint_indices_cache: dict[tuple[str, tuple[str, ...]], list[int]] = {}
+        self._prewarmed_solvers: set[int] = set()
         self._ik_prewarmed = False
+        self._reward_accepts_env_ids = self._supports_env_idx_list(
+            getattr(getattr(env, "reward_manager", None), "get_reward", None)
+        )
         self.grip_commands: dict[str, list[float]] = {
             arm: [1.0] * self.num_envs for arm in self.ARMS
         }
         self.joint_targets: dict[str, list[np.ndarray]] = {arm: [] for arm in self.ARMS}
         self.sync_from_sim()
 
+    @staticmethod
+    def _supports_env_idx_list(fn: Any) -> bool:
+        if not callable(fn):
+            return False
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "env_idx_list" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def close(self) -> None:
+        """Destroy any standalone batched cuRobo IK solvers owned by this controller."""
+        for solver in self._batched_ik_solvers.values():
+            if solver is None:
+                continue
+            try:
+                solver.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self._batched_ik_solvers.clear()
+        self._prewarmed_solvers.clear()
+        self._ik_prewarmed = False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     def prewarm_ik(self) -> None:
         """Build and prewarm cuRobo IK solvers for all arms once before rollout."""
         if self._ik_prewarmed:
             return
+        seen_robot_names: set[str] = set()
         for robot in self.robots.values():
+            if robot.robot_name in seen_robot_names:
+                continue
+            seen_robot_names.add(robot.robot_name)
             planner = self._ensure_planner(robot)
-            self._get_batched_ik_solver(robot, planner)
+            batched_solver = self._get_batched_ik_solver(robot, planner)
+            if batched_solver is not None:
+                solver = batched_solver
+                batch_size = self.num_envs
+            else:
+                solver = getattr(planner, "ik_solver", None)
+                batch_size = 1
+            if solver is None or not getattr(planner, "use_cuda_graph", True):
+                continue
+            spec = (batch_size, self.IK_SEED_N)
+            if id(solver) in self._prewarmed_solvers or (
+                solver is getattr(planner, "ik_solver", None)
+                and getattr(planner, "_ik_prewarmed_spec", None) == spec
+            ):
+                self._prewarmed_solvers.add(id(solver))
+                continue
+            prewarm_fn = getattr(planner, "prewarm_ik_solver", None)
+            if not callable(prewarm_fn):
+                try:
+                    from env.planner_manager.curobo_planner import CuroboPlanner
+
+                    prewarm_fn = CuroboPlanner.prewarm_ik_solver
+                except ImportError:
+                    prewarm_fn = None
+            if callable(prewarm_fn) and prewarm_fn(
+                solver, batch_size=batch_size, return_seeds=self.IK_SEED_N
+            ):
+                self._prewarmed_solvers.add(id(solver))
+                if solver is getattr(planner, "ik_solver", None):
+                    planner._ik_prewarmed_spec = spec
         self._ik_prewarmed = True
 
     @staticmethod
@@ -147,16 +229,18 @@ class BatchMotionController:
             span = max(upper - lower, 1e-9)
             gripper_move = getattr(robot, "gripper_move", None) or {}
             sign = gripper_move.get("sign", 1)
-            raw_open = [
-                float(np.clip((float(fingers_map[i][0]) - lower) / span, 0.0, 1.0))
-                for i in self.all_env_ids
-            ]
+            raw_open = []
+            for i in self.all_env_ids:
+                finger_val = float(fingers_map[i][0])
+                if not math.isfinite(finger_val):
+                    raw_open.append(1.0 if sign == 1 else 0.0)
+                else:
+                    raw_open.append(float(np.clip((finger_val - lower) / span, 0.0, 1.0)))
             self.grip_commands[arm] = raw_open if sign == 1 else [1.0 - v for v in raw_open]
 
     def states(self) -> list[dict[str, dict[str, float]] | None]:
         """Return PEAR-rounded state dicts per slot (``None`` for non-finite poses)."""
-        poses, nonfinite = self._measured_tool_poses_batch_checked(self.all_env_ids)
-        fingers = self._fingers_batch(self.all_env_ids)
+        poses, fingers, nonfinite = self._read_state_batch_checked(self.all_env_ids)
         out: list[dict[str, dict[str, float]] | None] = []
         for i in self.all_env_ids:
             if i in nonfinite:
@@ -232,6 +316,7 @@ class BatchMotionController:
         if not env_indices:
             return {}
         import torch
+
         from utils.transformer import calculate_target_pose
 
         planner = self._ensure_planner(robot)
@@ -288,10 +373,11 @@ class BatchMotionController:
             return {}
 
         names = list(result.js_solution.joint_names)
-        joint_indices = self._ik_joint_indices_cache.get(robot.robot_name)
+        cache_key = (robot.robot_name, tuple(names))
+        joint_indices = self._ik_joint_indices_cache.get(cache_key)
         if joint_indices is None:
             joint_indices = [names.index(name) for name in planner.active_joints_name]
-            self._ik_joint_indices_cache[robot.robot_name] = joint_indices
+            self._ik_joint_indices_cache[cache_key] = joint_indices
         # Shape normalized to (B, S, dof_active) on GPU.
         sol_pos = result.js_solution.position.detach().reshape(batch_size, -1, len(names))
         sol_active = sol_pos[:actual, :, joint_indices]
@@ -304,11 +390,18 @@ class BatchMotionController:
 
         two_pi = 2.0 * math.pi
         wrapped = sol_active - two_pi * torch.round((sol_active - curr_exp) / two_pi)
+        finite_sol = torch.isfinite(wrapped).all(dim=-1)
         delta = wrapped - curr_exp
         jump = delta.abs().amax(dim=-1)  # (actual, S)
         elbow = wrapped[..., self.ELBOW_INDEX]
         lower_limit, upper_limit = self.ELBOW_RANGE_RAD
-        valid = succ & (elbow >= lower_limit) & (elbow <= upper_limit) & (jump <= self.IK_JUMP_RAD)
+        valid = (
+            succ
+            & finite_sol
+            & (elbow >= lower_limit)
+            & (elbow <= upper_limit)
+            & (jump <= self.IK_JUMP_RAD)
+        )
 
         has_valid = valid.any(dim=-1)  # (actual,)
         first_idx = valid.to(torch.int64).argmax(dim=-1)  # (actual,)
@@ -360,6 +453,8 @@ class BatchMotionController:
             succ_seeds = np.flatnonzero(result.success.detach().cpu().numpy().reshape(-1))
             for seed in succ_seeds:
                 joints = positions[seed, joint_indices].astype(np.float32)
+                if not np.all(np.isfinite(joints)):
+                    continue
                 joints = joints - np.float32(2 * np.pi) * np.round(
                     (joints - curr_q) / np.float32(2 * np.pi)
                 )
@@ -374,6 +469,67 @@ class BatchMotionController:
                     break
         return solved
 
+    def _evaluate_step_rewards(self, running: list[int]) -> list[float]:
+        """Evaluate step rewards for ``running`` slots without mutating mid-episode slots."""
+        reward_manager = self.env.reward_manager
+        if self._reward_accepts_env_ids:
+            step_rewards = list(reward_manager.get_reward(final_check=False, env_idx_list=running))
+            final_envs = [
+                i
+                for i in running
+                if int(self.env.take_action_cnt[i]) >= self.step_limit
+                or not bool(self.env.success[i])
+            ]
+            if final_envs:
+                final_rewards = reward_manager.get_reward(
+                    final_check=True, env_idx_list=final_envs
+                )
+                for i in final_envs:
+                    step_rewards[i] = final_rewards[i]
+            return step_rewards
+
+        step_rewards = list(reward_manager.get_reward(final_check=False))
+        # Fallback for mock/legacy RewardManager without env_idx_list support:
+        # evaluate final_check_list only for slots that reached timeout or task failure.
+        final_check_list = getattr(reward_manager, "final_check_list", None)
+        if final_check_list is not None:
+            need_recheck = False
+            for i in running:
+                is_final = int(self.env.take_action_cnt[i]) >= self.step_limit or not bool(
+                    self.env.success[i]
+                )
+                if (
+                    is_final
+                    and i < len(final_check_list)
+                    and final_check_list[i]
+                    and reward_manager.func_parser._check_env_success(i)
+                    and all(reward_manager.check_once(chk, i) for chk in final_check_list[i][0])
+                ):
+                    final_check_list[i].pop(0)
+                    need_recheck = True
+            if need_recheck:
+                step_rewards = list(reward_manager.get_reward(final_check=False))
+        return step_rewards
+
+    def _mark_slot_unstable(
+        self,
+        slot_idx: int,
+        slot_results: list[dict[str, Any]],
+        terminated_batch: list[bool],
+        truncated_batch: list[bool],
+    ) -> None:
+        self.env.end_flag[slot_idx] = True
+        self.env.success[slot_idx] = False
+        terminated_batch[slot_idx] = False
+        truncated_batch[slot_idx] = True
+        slot_results[slot_idx].update(
+            outcome="done",
+            done=True,
+            success=False,
+            reward=0.0,
+            env_end_reason="unstable",
+        )
+
     def move_batch(
         self,
         actions: Sequence[dict[str, dict[str, float]] | None],
@@ -386,31 +542,51 @@ class BatchMotionController:
         if len(actions) != self.num_envs:
             raise ValueError(f"Expected {self.num_envs} macro actions, got {len(actions)}")
 
-        manager = self.env.robot_manager
-        active_slots: list[int] = [
-            i
-            for i in self.all_env_ids
-            if actions[i] is not None and not terminated_batch[i] and not truncated_batch[i]
-        ]
+        self.last_timing = {
+            "ik_s": 0.0,
+            "physx_s": 0.0,
+            "state_s": 0.0,
+            "control_steps": 0,
+            "ik_calls": 0,
+        }
 
-        slot_results: list[dict[str, Any]] = [
-            {
-                "outcome": "already_done"
-                if (terminated_batch[i] or truncated_batch[i])
-                else "skipped",
-                "done": bool(terminated_batch[i] or truncated_batch[i]),
-                "success": bool(terminated_batch[i]),
-                "reward": 0.0,
-                "native_steps": 0,
-                "env_end_reason": None,
-            }
-            for i in self.all_env_ids
-        ]
+        manager = self.env.robot_manager
+        active_slots: list[int] = []
+        slot_results: list[dict[str, Any]] = []
+        for i in self.all_env_ids:
+            already_done = bool(terminated_batch[i] or truncated_batch[i])
+            if not already_done and actions[i] is not None:
+                pre_exhausted = (
+                    int(self.env.take_action_cnt[i]) >= self.step_limit
+                    or bool(self.env.end_flag[i])
+                    or not bool(self.env.success[i])
+                )
+                if pre_exhausted:
+                    self.env.end_flag[i] = True
+                    truncated_batch[i] = True
+                    already_done = True
+                else:
+                    active_slots.append(i)
+            slot_results.append(
+                {
+                    "outcome": "already_done" if already_done else "skipped",
+                    "done": already_done,
+                    "success": bool(terminated_batch[i]),
+                    "reward": 0.0,
+                    "native_steps": 0,
+                    "env_end_reason": None,
+                }
+            )
         if not active_slots:
             return slot_results
 
-        # Compute per-slot goals and initial waypoint state in one batched state read.
-        measured_q = self._measured_quantities_batch(active_slots)
+        # Single checked state read at turn entry: isolate any already-unstable or
+        # non-finite slot without crashing healthy sibling slots.
+        t_init_state = time.perf_counter()
+        tool_poses_all, fingers_all, nonfinite_init = self._read_state_batch_checked(active_slots)
+        state_s = time.perf_counter() - t_init_state
+        unstable_init = set(getattr(self.env, "unstable_envs", ()))
+
         goal_poses: dict[int, dict[str, list[float]]] = {}
         gripper_arms: dict[int, list[str]] = {}
         start_poses: dict[int, dict[str, list[float]]] = {}
@@ -423,13 +599,17 @@ class BatchMotionController:
         stopped_arms: dict[int, set[str]] = {}
         finger_joints: dict[int, dict[str, np.ndarray]] = {}
         still_steps: dict[int, dict[str, int]] = {}
-        grippers_done_flag: dict[int, bool] = {}
 
-        tool_poses_all = self._measured_tool_poses_batch(active_slots)
-        fingers_all = self._fingers_batch(active_slots)
-
-        for idx_pos, i in enumerate(active_slots):
-            goals = self._goals_from_quantities(actions[i], measured_q[idx_pos])  # type: ignore[arg-type]
+        running: list[int] = []
+        for i in active_slots:
+            if i in nonfinite_init or i in unstable_init:
+                self._mark_slot_unstable(i, slot_results, terminated_batch, truncated_batch)
+                continue
+            exact_q = self.quantities(
+                {arm: tool_poses_all[arm][i] for arm in self.ARMS},
+                {arm: [float(x) for x in fingers_all[arm][i]] for arm in self.ARMS},
+            )
+            goals = self._goals_from_quantities(actions[i], exact_q)  # type: ignore[arg-type]
             g_poses = {arm: g["pose"] for arm, g in goals.items() if g["pose"] is not None}
             g_arms = [arm for arm, g in goals.items() if g["opening"] is not None]
             for arm in g_arms:
@@ -454,17 +634,41 @@ class BatchMotionController:
             stopped_arms[i] = set()
             finger_joints[i] = {arm: fingers_all[arm][i] for arm in g_arms}
             still_steps[i] = dict.fromkeys(g_arms, 0)
-            grippers_done_flag[i] = not g_arms
+            running.append(i)
 
-        running = list(active_slots)
         ik_s = 0.0
         physx_s = 0.0
-        state_s = 0.0
         control_steps = 0
         ik_calls = 0
         for _ in range(self.MAX_ACTION_STEP_N):
             if not running:
                 break
+
+            # Read current arm joints once; isolate any slot with non-finite joints before IK/PhysX.
+            t_ik = time.perf_counter()
+            curr_joints_by_arm: dict[str, dict[int, np.ndarray]] = {}
+            prefetched_joints: dict[int, dict[int, Any]] = {}
+            nonfinite_joints: set[int] = set()
+            for arm, robot in self.robots.items():
+                curr_map = manager.get_joint(robot, running)
+                prefetched_joints[id(robot)] = curr_map
+                curr_joints_by_arm[arm] = {}
+                for i in running:
+                    arr = np.asarray(curr_map[i], dtype=np.float32)
+                    if not np.all(np.isfinite(arr)):
+                        nonfinite_joints.add(i)
+                    else:
+                        curr_joints_by_arm[arm][i] = arr
+
+            if nonfinite_joints:
+                for i in running:
+                    if i in nonfinite_joints:
+                        self._mark_slot_unstable(i, slot_results, terminated_batch, truncated_batch)
+                running = [i for i in running if i not in nonfinite_joints]
+                if not running:
+                    ik_s += time.perf_counter() - t_ik
+                    break
+
             control_steps += 1
 
             # Advance waypoints for every still-moving arm in every running slot.
@@ -491,15 +695,11 @@ class BatchMotionController:
                     moving_by_arm[arm][1].append(self.link_pose_of_tool(waypoints[i][arm]))
 
             # Batched GPU IK per arm across all moving slots.
-            t_ik = time.perf_counter()
-            prefetched_joints: dict[int, dict[int, Any]] = {}
             for arm, robot in self.robots.items():
-                curr_map = manager.get_joint(robot, running)
-                prefetched_joints[id(robot)] = curr_map
                 slot_ids, link_poses = moving_by_arm[arm]
                 if not slot_ids:
                     continue
-                curr_list = [np.asarray(curr_map[i], dtype=np.float32) for i in slot_ids]
+                curr_list = [curr_joints_by_arm[arm][i] for i in slot_ids]
                 solved = self._solve_ik_batch(robot, slot_ids, link_poses, curr_list)
                 ik_calls += 1
                 for i, joints in solved.items():
@@ -538,41 +738,19 @@ class BatchMotionController:
                 slot_results[i]["native_steps"] += 1
 
             manager.control_manager.push(running, seqs)
-            while manager.control_manager.get_empty(running) != running:
-                self.env.step(running)
+            action_ctx_fn = getattr(self.env, "reward_action_context", None)
+            with action_ctx_fn(running) if callable(action_ctx_fn) else nullcontext():
+                while manager.control_manager.get_empty(running) != running:
+                    self.env.step(running)
+                self.env.reward_manager.step(running)
 
-            self.env.reward_manager.step(running)
-            step_rewards = self.env.reward_manager.get_reward(final_check=False)
+            step_rewards = self._evaluate_step_rewards(running)
             unstable_set = set(getattr(self.env, "unstable_envs", ()))
-            # Evaluate final_check_list only for slots that reached timeout or task failure
-            # without mutating active mid-episode slots in the same cohort.
-            final_check_list = getattr(self.env.reward_manager, "final_check_list", None)
-            if final_check_list is not None:
-                need_recheck = False
-                for i in running:
-                    is_final = int(self.env.take_action_cnt[i]) >= self.step_limit or not bool(
-                        self.env.success[i]
-                    )
-                    if (
-                        is_final
-                        and i < len(final_check_list)
-                        and final_check_list[i]
-                        and self.env.reward_manager.func_parser._check_env_success(i)
-                        and all(
-                            self.env.reward_manager.check_once(chk, i)
-                            for chk in final_check_list[i][0]
-                        )
-                    ):
-                        final_check_list[i].pop(0)
-                        need_recheck = True
-                if need_recheck:
-                    step_rewards = self.env.reward_manager.get_reward(final_check=False)
             physx_s += time.perf_counter() - t_physx
 
             # Read updated tool poses and fingers once across all running slots.
             t_state = time.perf_counter()
-            tool_poses_all, nonfinite_slots = self._measured_tool_poses_batch_checked(running)
-            fingers_all = self._fingers_batch(running)
+            tool_poses_all, fingers_all, nonfinite_slots = self._read_state_batch_checked(running)
             state_s += time.perf_counter() - t_state
 
             next_running: list[int] = []
@@ -636,11 +814,8 @@ class BatchMotionController:
                     self._gripper_done(arm, i, finger_joints[i][arm], still_steps[i][arm])
                     for arm in gripper_arms[i]
                 )
-                grippers_done_flag[i] = g_done
                 if len(reached_arms[i] | stopped_arms[i]) == len(goal_poses[i]) and g_done:
-                    slot_results[i]["outcome"] = (
-                        "reached" if not stopped_arms[i] and g_done else "stopped"
-                    )
+                    slot_results[i]["outcome"] = "reached" if not stopped_arms[i] else "stopped"
                     continue
 
                 next_running.append(i)
@@ -665,8 +840,9 @@ class BatchMotionController:
 
     def _hold(self, arm: str, env_idx: int) -> None:
         robot = self.robots[arm]
-        q = self.env.robot_manager.get_joint(robot, [env_idx])[env_idx]
-        self.joint_targets[arm][env_idx] = np.asarray(q, dtype=np.float32).copy()
+        q = np.asarray(self.env.robot_manager.get_joint(robot, [env_idx])[env_idx], dtype=np.float32)
+        if np.all(np.isfinite(q)):
+            self.joint_targets[arm][env_idx] = q.copy()
 
     def _gripper_done(
         self, arm: str, env_idx: int, finger_joints: np.ndarray, still_step_n: int
@@ -677,21 +853,35 @@ class BatchMotionController:
             or abs(float(finger_joints[0]) - opening) <= self.GRIP_TOL_M
         )
 
+    def _read_state_batch_checked(
+        self, env_ids: list[int]
+    ) -> tuple[dict[str, dict[int, list[float]]], dict[str, dict[int, np.ndarray]], set[int]]:
+        manager = self.env.robot_manager
+        poses: dict[str, dict[int, list[float]]] = {arm: {} for arm in self.robots}
+        fingers: dict[str, dict[int, np.ndarray]] = {arm: {} for arm in self.robots}
+        nonfinite: set[int] = set()
+        for arm, robot in self.robots.items():
+            raw_pose = manager.get_real_endpose(robot, env_ids)
+            raw_finger = manager.get_end_effector_real_val(robot, env_ids)
+            for i in env_ids:
+                p_arr = np.asarray(raw_pose[i], dtype=np.float64)
+                f_arr = np.asarray(raw_finger[i], dtype=np.float64)
+                if (
+                    not np.all(np.isfinite(p_arr))
+                    or float(np.linalg.norm(p_arr[3:])) == 0.0
+                    or not np.all(np.isfinite(f_arr))
+                ):
+                    nonfinite.add(i)
+                else:
+                    poses[arm][i] = self.tool_pose_of_link(p_arr)
+                    fingers[arm][i] = f_arr
+        return poses, fingers, nonfinite
+
     def _measured_tool_poses_batch_checked(
         self, env_ids: list[int]
     ) -> tuple[dict[str, dict[int, list[float]]], set[int]]:
-        manager = self.env.robot_manager
-        out: dict[str, dict[int, list[float]]] = {arm: {} for arm in self.robots}
-        nonfinite: set[int] = set()
-        for arm, robot in self.robots.items():
-            raw = manager.get_real_endpose(robot, env_ids)
-            for i in env_ids:
-                arr = np.asarray(raw[i], dtype=np.float64)
-                if not np.all(np.isfinite(arr)) or float(np.linalg.norm(arr[3:])) == 0.0:
-                    nonfinite.add(i)
-                else:
-                    out[arm][i] = self.tool_pose_of_link(arr)
-        return out, nonfinite
+        poses, _, nonfinite = self._read_state_batch_checked(env_ids)
+        return poses, nonfinite
 
     def _measured_tool_poses_batch(self, env_ids: list[int]) -> dict[str, dict[int, list[float]]]:
         manager = self.env.robot_manager
@@ -728,13 +918,23 @@ class BatchMotionController:
         goals: dict[str, Any] = {}
         for arm in self.ARMS:
             changes, qty = action[f"{arm}_arm"], exact_quantities[f"{arm}_arm"]
-            is_moved = any(float(v) != 0.0 for v in changes.values())
+            parsed_changes: dict[str, float] = {}
+            for k in qty:
+                delta = float(changes[k])
+                if not math.isfinite(delta):
+                    raise ValueError(f"Macro action {arm}_arm.{k} must be finite, got {delta!r}")
+                parsed_changes[k] = delta
+            is_moved = any(v != 0.0 for v in parsed_changes.values())
             pose = (
-                self.tool_pose_of_quantities({k: qty[k] + float(changes[k]) for k in qty})
+                self.tool_pose_of_quantities({k: qty[k] + parsed_changes[k] for k in qty})
                 if is_moved
                 else None
             )
             width_change = float(action[f"{arm}_gripper"]["width"])
+            if not math.isfinite(width_change):
+                raise ValueError(
+                    f"Macro action {arm}_gripper.width must be finite, got {width_change!r}"
+                )
             opening = None if width_change == 0.0 else (1.0 if width_change > 0.0 else 0.0)
             if pose is not None or opening is not None:
                 goals[arm] = {"pose": pose, "opening": opening}
